@@ -9,11 +9,13 @@ const { setTimeout: delay } = require('node:timers/promises');
 const queueDirectory = join(__dirname, 'queue');
 const unreadDirectory = join(__dirname, 'unread');
 const unreadTitlePath = join(__dirname, 'unread-title.txt');
+const scratchDirectory = join(__dirname, 'scratch');
 const defaultIndex = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'session_index.jsonl');
 const workerId = createHash('sha256').update(__dirname.toLowerCase()).digest('hex').slice(0, 24);
 const workerPipe = `\\\\.\\pipe\\codex-session-voice-${workerId}`;
 const threadIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const turnIdPattern = /^[\w-]{1,160}$/;
+const recentTurnSeconds = 120;
 
 const speechCommand = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -21,7 +23,8 @@ $ErrorActionPreference = 'Stop'
 function Test-VoiceShouldSkip([switch]$DuringPlayback) {
     if (!$env:CODEX_VOICE_TURN) { return $false }
     $mode = if ($DuringPlayback) { '--should-stop' } else { '--should-skip' }
-    & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN
+    $goalId = if ($env:CODEX_VOICE_GOAL) { $env:CODEX_VOICE_GOAL } else { '-' }
+    & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN $goalId
     return $LASTEXITCODE -eq 0
 }
 
@@ -296,7 +299,7 @@ function readSpokenSummary(message) {
     }
     const marked = lines.map(line => /^<!--[ \t]*语音摘要[：:][ \t]*(.+?)[ \t]*-->$/.exec(line)?.[1])
         .filter(Boolean).at(-1);
-    const paragraph = marked || lines.find(line => !/^(?:[#>|<]|[-*+] |\d+[.)] )/.test(line));
+    const paragraph = lines.find(line => !/^(?:[#>|<]|[-*+] |\d+[.)] )/.test(line)) || marked;
     if (!paragraph) return '';
 
     const text = cleanTitle(paragraph.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[`*_]/g, ''));
@@ -375,12 +378,24 @@ async function hasReadTurn(indexPath, threadId, turnId) {
         if (!historyFile) return false;
         const history = new DatabaseSync(join(directory, historyFile), { readOnly: true, timeout: 350 });
         try {
-            const order = history.prepare('SELECT rollout_ordinal FROM thread_turns WHERE thread_id = ? AND turn_id = ?');
-            const target = order.get(threadId, turnId);
-            const seenThrough = order.get(threadId, boundary);
-            return Boolean(target && seenThrough && target.rollout_ordinal < seenThrough.rollout_ordinal);
+            const target = historyTurn(history, threadId, turnId);
+            const seenThrough = historyTurn(history, threadId, boundary);
+            if (!target || !seenThrough) return false;
+            if (target.threadId === seenThrough.threadId) return target.ordinal < seenThrough.ordinal;
+            // Ordinals belong to one history projection. Compare terminal timestamps across projections.
+            return Number.isFinite(target.finishedAt) && target.finishedAt > 0
+                && Number.isFinite(seenThrough.finishedAt) && target.finishedAt < seenThrough.finishedAt;
         } finally { history.close(); }
-    } catch { return false; }
+    } catch { return undefined; }
+}
+
+function historyTurn(history, threadId, turnId) {
+    const columns = 'thread_id AS threadId, turn_id AS id, rollout_ordinal AS ordinal, status, completed_at AS finishedAt';
+    const direct = history.prepare(`SELECT ${columns} FROM thread_turns WHERE thread_id = ? AND turn_id = ?`)
+        .get(threadId, turnId);
+    if (direct || !threadIdPattern.test(turnId)) return direct;
+    const matches = history.prepare(`SELECT ${columns} FROM thread_turns WHERE turn_id = ? LIMIT 2`).all(turnId);
+    return matches.length === 1 ? matches[0] : undefined;
 }
 
 async function openCodexDatabase(indexPath, prefix) {
@@ -389,6 +404,27 @@ async function openCodexDatabase(indexPath, prefix) {
     if (!database) return null;
     const { DatabaseSync } = require('node:sqlite');
     return new DatabaseSync(join(directory, database), { readOnly: true, timeout: 350 });
+}
+
+async function notificationVisibility(indexPath, threadId) {
+    try {
+        const state = await openCodexDatabase(indexPath, 'state');
+        if (!state) return 'unknown';
+        try {
+            const thread = state.prepare('SELECT archived, attached_thread_parent_id AS parent FROM threads WHERE id = ?')
+                .get(threadId);
+            if (!thread) return 'unknown';
+            return thread.archived || thread.parent !== null ? 'hidden' : 'standalone';
+        } catch (error) {
+            // A pre-attachment schema can still identify its own standalone threads.
+            if (!/^no such column: attached_thread_parent_id\b/.test(error.message)) throw error;
+            const thread = state.prepare('SELECT archived FROM threads WHERE id = ?').get(threadId);
+            if (!thread) return 'unknown';
+            return thread.archived ? 'hidden' : 'standalone';
+        } finally { state.close(); }
+    } catch {
+        return 'unknown';
+    }
 }
 
 async function readGoal(indexPath, threadId) {
@@ -425,17 +461,7 @@ async function workState(indexPath, threadId, turnId) {
         if (historyFile && turnIdPattern.test(turnId || '')) {
             const history = new DatabaseSync(join(directory, historyFile), { readOnly: true, timeout: 350 });
             try {
-                const columns = 'thread_id AS threadId, rollout_ordinal AS ordinal, status';
-                let finished = history.prepare(`
-                    SELECT ${columns} FROM thread_turns WHERE thread_id = ? AND turn_id = ?
-                `).get(threadId, turnId);
-                if (!finished && threadIdPattern.test(turnId)) {
-                    // A linked chat can store its turns under a different history thread.
-                    const matches = history.prepare(`
-                        SELECT ${columns} FROM thread_turns WHERE turn_id = ? LIMIT 2
-                    `).all(turnId);
-                    if (matches.length === 1) finished = matches[0];
-                }
+                const finished = historyTurn(history, threadId, turnId);
                 if (finished) {
                     storageThread = finished.threadId;
                     if (finished.status === 'inProgress') return busy;
@@ -468,17 +494,29 @@ async function workState(indexPath, threadId, turnId) {
         return { unfinished: false, revision };
     } catch {
         // A present but unreadable work queue is not evidence that the thread is idle.
-        return busy;
+        return { unfinished: true, unavailable: true };
     }
 }
 
-async function shouldSkipAnnouncement(indexPath, threadId, turnId, duringPlayback = false) {
-    if ((await workState(indexPath, threadId, turnId)).unfinished) return true;
+async function shouldSkipAnnouncement(indexPath, threadId, turnId, duringPlayback, blockedGoalId) {
+    const visibility = await notificationVisibility(indexPath, threadId);
+    if (visibility === 'hidden' || (!duringPlayback && visibility === 'unknown')) return true;
+    const work = await workState(indexPath, threadId, turnId);
+    if (work.unfinished && !(duringPlayback && work.unavailable)) return true;
+    if (blockedGoalId && blockedGoalId !== '-') {
+        try {
+            const goal = await readGoal(indexPath, threadId);
+            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return true;
+        } catch {
+            if (!duringPlayback) return true;
+        }
+    }
     if (duringPlayback) {
         const stopOnRead = (await readFile(join(__dirname, 'stop-on-read.txt'), 'utf8').catch(() => '')).trim();
         if (stopOnRead === '0') return false;
     }
-    return hasReadTurn(indexPath, threadId, turnId);
+    const read = await hasReadTurn(indexPath, threadId, turnId);
+    return read === true || (!duringPlayback && read === undefined);
 }
 
 function run(executable, args, options) {
@@ -497,13 +535,17 @@ async function readVolume() {
     return /^\d{1,3}$/.test(volumeText) && Number(volumeText) <= 200 ? Number(volumeText) : 100;
 }
 
-function playSpeech(volume, options, test = false) {
+async function playSpeech(volume, options, test = false) {
+    await mkdir(scratchDirectory, { recursive: true });
     return run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
         '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(speechCommand, 'utf16le').toString('base64'),
     ], {
         stdio: test ? 'inherit' : 'ignore', windowsHide: true,
         env: {
             ...process.env,
+            TEMP: scratchDirectory,
+            TMP: scratchDirectory,
+            TMPDIR: scratchDirectory,
             CODEX_VOICE_DIRECTORY: __dirname,
             CODEX_VOICE_TEST: test ? '1' : '',
             CODEX_VOICE_VOLUME: '100',
@@ -511,6 +553,7 @@ function playSpeech(volume, options, test = false) {
             CODEX_VOICE_REPLAY: '',
             CODEX_VOICE_TITLE: '',
             CODEX_VOICE_TURN: '',
+            CODEX_VOICE_GOAL: '',
             ...options,
         },
     });
@@ -526,13 +569,21 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
     const key = notificationKey({ indexPath: index, threadId, turnId });
     if (!test && key && handled?.has(key)) return;
     if (!test) {
+        const visibility = await notificationVisibility(index, threadId);
+        if (visibility === 'unknown') return 'retry';
+        if (visibility === 'hidden') return;
         const initial = await workState(index, threadId, turnId);
-        if (initial.unfinished || await hasReadTurn(index, threadId, turnId)) return;
+        const initiallyRead = await hasReadTurn(index, threadId, turnId);
+        if (initial.unavailable || initiallyRead === undefined) return 'retry';
+        if (initial.unfinished || initiallyRead) return;
         // Queue and history are published separately. Wait through handoff and discard stale completions.
         await delay(1800);
         const settled = await workState(index, threadId, turnId);
-        if (settled.unfinished || settled.revision !== initial.revision || await hasReadTurn(index, threadId, turnId)) return;
-        const goal = await readGoal(index, threadId).catch(() => null);
+        if (settled.unavailable) return 'retry';
+        if (settled.unfinished || settled.revision !== initial.revision) return;
+        let goal;
+        try { goal = await readGoal(index, threadId); }
+        catch { return 'retry'; }
         if (blockedGoalId) {
             if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return;
         } else if (goal?.status === 'active' || goal?.status === 'paused' || goal?.status === 'blocked') {
@@ -546,7 +597,13 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
     if (!indexedTitle) return;
     const title = indexedTitle.replace(/^\[[^\[\]]+\]\s*/, '') || indexedTitle;
     if (!test) {
-        if (await shouldSkipAnnouncement(index, threadId, turnId)) return;
+        const visibility = await notificationVisibility(index, threadId);
+        if (visibility === 'hidden') return;
+        if (visibility === 'unknown') return 'retry';
+        const work = await workState(index, threadId, turnId);
+        const read = await hasReadTurn(index, threadId, turnId);
+        if (work.unavailable || read === undefined) return 'retry';
+        if (work.unfinished || read) return;
         if (key) handled?.set(key, Date.now());
         if (turnIdPattern.test(turnId || '')) {
             await saveUnreadTitle({ indexPath: index, threadId, turnId, title, blockedGoalId }).catch(() => {
@@ -575,6 +632,7 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
             CODEX_VOICE_INDEX: index,
             CODEX_VOICE_THREAD: threadId,
             CODEX_VOICE_TURN: turnId || '-',
+            CODEX_VOICE_GOAL: blockedGoalId || '',
         } : {}),
     }, test);
 }
@@ -654,7 +712,10 @@ async function newestUnreadTitle() {
             continue;
         }
         seenThreads.add(thread);
-        let resolved = await hasReadTurn(entry.indexPath, entry.threadId, entry.turnId);
+        const visibility = await notificationVisibility(entry.indexPath, entry.threadId);
+        if (visibility === 'unknown') continue;
+        let resolved = visibility === 'hidden' || await hasReadTurn(entry.indexPath, entry.threadId, entry.turnId);
+        if (resolved === undefined) continue;
         if (!resolved && entry.blockedGoalId) {
             resolved = await readGoal(entry.indexPath, entry.threadId).then(goal =>
                 goal?.id !== entry.blockedGoalId || goal?.status !== 'blocked', () => false);
@@ -681,6 +742,33 @@ async function watchUnreadTitles() {
     }
 }
 
+async function findBlockedGoalTurn(indexPath, goal) {
+    if (!Number.isFinite(goal.updatedAt)) return undefined;
+    const state = await openCodexDatabase(indexPath, 'state');
+    let publishedId;
+    if (state) {
+        try {
+            publishedId = state.prepare('SELECT last_published_turn FROM thread_read_receipts WHERE thread_id = ?')
+                .get(goal.threadId)?.last_published_turn;
+        } finally { state.close(); }
+    }
+    const history = await openCodexDatabase(indexPath, 'thread_history');
+    if (!history) return undefined;
+    try {
+        const published = publishedId && historyTurn(history, goal.threadId, publishedId);
+        const local = history.prepare(`
+            SELECT turn_id AS id, status, completed_at AS finishedAt FROM thread_turns
+            WHERE thread_id = ? AND (root_turn_id IS NULL OR root_turn_id = turn_id)
+            ORDER BY rollout_ordinal DESC LIMIT 1
+        `).get(goal.threadId);
+        // A dormant local history can refer to an interruption from an unrelated older run.
+        const earliest = Math.floor(goal.updatedAt / 1000) - recentTurnSeconds;
+        return [published, local].filter(turn => turn?.finishedAt >= earliest &&
+            ['completed', 'failed', 'interrupted'].includes(turn.status))
+            .sort((left, right) => right.finishedAt - left.finishedAt)[0];
+    } finally { history.close(); }
+}
+
 async function watchBlockedGoals(indexPath) {
     let observed;
     for (;;) {
@@ -689,23 +777,14 @@ async function watchBlockedGoals(indexPath) {
             if (goals) {
                 let blocked;
                 try {
-                    blocked = goals.prepare("SELECT goal_id AS id, thread_id AS threadId FROM thread_goals WHERE status = 'blocked'").all();
+                    blocked = goals.prepare("SELECT goal_id AS id, thread_id AS threadId, updated_at_ms AS updatedAt FROM thread_goals WHERE status = 'blocked'").all();
                 } finally { goals.close(); }
                 const current = new Set(blocked.map(goal => goal.id));
                 if (observed) {
                     for (const goal of blocked) {
                         if (observed.has(goal.id) || !threadIdPattern.test(goal.threadId)) continue;
-                        const history = await openCodexDatabase(indexPath, 'thread_history');
-                        if (!history) continue;
-                        let turn;
-                        try {
-                            turn = history.prepare(`
-                                SELECT turn_id AS id, status FROM thread_turns
-                                WHERE thread_id = ? AND (root_turn_id IS NULL OR root_turn_id = turn_id)
-                                ORDER BY rollout_ordinal DESC LIMIT 1
-                            `).get(goal.threadId);
-                        } finally { history.close(); }
-                        if (!turn || !['completed', 'failed', 'interrupted'].includes(turn.status)) continue;
+                        const turn = await findBlockedGoalTurn(indexPath, goal);
+                        if (!turn) continue;
                         await enqueue({
                             indexPath, threadId: goal.threadId, turnId: turn.id, blockedGoalId: goal.id,
                             summary: '持续任务遇到阻塞，请查看需要处理的事项。',
@@ -757,7 +836,7 @@ async function watchCompletedTurns(indexPath, handled) {
                         const find = history.prepare(`${publishedTurn} WHERE t.thread_id = ? AND t.turn_id = ?`);
                         const findById = history.prepare(`${publishedTurn} WHERE t.turn_id = ? LIMIT 2`);
                         const latest = Math.floor(now / 1000) - 2;
-                        const earliest = Math.max(started, latest - 120);
+                        const earliest = Math.max(started, latest - recentTurnSeconds);
                         for (const receipt of receipts) {
                             if (!threadIdPattern.test(receipt.threadId) || !turnIdPattern.test(receipt.turnId)) continue;
                             const job = { indexPath, ...receipt };
@@ -834,7 +913,9 @@ async function workQueue() {
             try {
                 const job = JSON.parse(raw);
                 if (typeof job?.indexPath === 'string' && threadIdPattern.test(job?.threadId ?? '')) {
-                    await speak(job, undefined, handled);
+                    const result = await speak(job, undefined, handled);
+                    const enqueuedAt = Number(name.split('-', 1)[0]);
+                    if (result === 'retry' && Date.now() - enqueuedAt < recentTurnSeconds * 1000) continue;
                 }
             } catch {
                 process.stderr.write('Codex voice queue item failed.\n');
@@ -848,7 +929,7 @@ async function workQueue() {
 async function main(args) {
     const mode = args[0];
     if (mode === '--should-skip' || mode === '--should-stop') {
-        process.exitCode = await shouldSkipAnnouncement(args[1], args[2], args[3], mode === '--should-stop') ? 0 : 1;
+        process.exitCode = await shouldSkipAnnouncement(args[1], args[2], args[3], mode === '--should-stop', args[4]) ? 0 : 1;
         return;
     }
     if (mode === '--is-read') {

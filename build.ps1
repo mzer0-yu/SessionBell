@@ -25,7 +25,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not build the desktop widget.' }
 & $csc /nologo /codepage:65001 /target:exe /optimize+ "/out:$player" (Join-Path $PSScriptRoot 'desktop-pet/VoicePlayer.cs')
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the playback helper.' }
 
-foreach ($relative in 'notify.cjs', 'LICENSE', 'model-auditions/speak.py', 'qwen/speak.py', 'kokoro/speak.py') {
+foreach ($relative in 'notify.cjs', 'VERSION', 'LICENSE', 'model-auditions/speak.py', 'qwen/speak.py', 'kokoro/speak.py') {
     $target = Join-Path $OutputDirectory $relative
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $relative) -Destination $target
