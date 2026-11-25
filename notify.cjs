@@ -7,6 +7,8 @@ const { dirname, join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const queueDirectory = join(__dirname, 'queue');
+const unreadDirectory = join(__dirname, 'unread');
+const unreadTitlePath = join(__dirname, 'unread-title.txt');
 const defaultIndex = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'session_index.jsonl');
 const workerId = createHash('sha256').update(__dirname.toLowerCase()).digest('hex').slice(0, 24);
 const workerPipe = `\\\\.\\pipe\\codex-session-voice-${workerId}`;
@@ -16,33 +18,36 @@ const turnIdPattern = /^[\w-]{1,160}$/;
 const speechCommand = String.raw`
 $ErrorActionPreference = 'Stop'
 
-function Test-VoiceViewed {
-    if (!$env:CODEX_VOICE_READ_TURN) { return $false }
-    & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT --is-read $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_READ_TURN
+function Test-VoiceShouldSkip([switch]$DuringPlayback) {
+    if (!$env:CODEX_VOICE_TURN) { return $false }
+    $mode = if ($DuringPlayback) { '--should-stop' } else { '--should-skip' }
+    & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN
     return $LASTEXITCODE -eq 0
 }
 
-function Play-VoiceAudio($audio) {
+function Play-VoiceAudio($audio, $pauseName) {
     $runtime = Join-Path $env:CODEX_VOICE_DIRECTORY 'desktop-pet\VoicePlayer.exe'
     if (Test-Path -LiteralPath $runtime) {
         $volumePath = Join-Path $env:CODEX_VOICE_DIRECTORY 'volume.txt'
-        if ($env:CODEX_VOICE_READ_TURN) {
-            if (Test-VoiceViewed) { return $false }
+        if ($pauseName) {
+            if (Test-VoiceShouldSkip) { return $false }
             $stopName = 'Local\CodexVoiceSeen-' + [guid]::NewGuid().ToString('N')
             $stop = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $stopName)
             $player = $null
             try {
-                $arguments = @(('"' + $audio + '"'), ('"' + $volumePath + '"'), $stopName)
+                $arguments = @(('"' + $audio + '"'), ('"' + $volumePath + '"'), $stopName, $pauseName)
                 $player = Start-Process -FilePath $runtime -ArgumentList $arguments -WindowStyle Hidden -PassThru
-                $viewed = $false
+                [void]$player.Handle
+                $skip = $false
                 while (!$player.WaitForExit(250)) {
-                    if (!$viewed -and (Test-VoiceViewed)) {
-                        $viewed = $true
+                    if (!$skip -and (Test-VoiceShouldSkip -DuringPlayback)) {
+                        $skip = $true
                         [void]$stop.Set()
                     }
                 }
-                if ($viewed) { return $false }
+                if ($skip) { return $false }
                 if ($player.ExitCode -eq 0) { return $true }
+                if ($player.ExitCode -eq 2) { throw 'The cached or synthesized recording is invalid.' }
             } finally {
                 $stop.Dispose()
                 if ($player) { $player.Dispose() }
@@ -50,9 +55,10 @@ function Play-VoiceAudio($audio) {
         } else {
             & $runtime $audio $volumePath
             if ($LASTEXITCODE -eq 0) { return $true }
+            if ($LASTEXITCODE -eq 2) { throw 'The cached or synthesized recording is invalid.' }
         }
     }
-    if (Test-VoiceViewed) { return $false }
+    if (Test-VoiceShouldSkip) { return $false }
     $gain = [int]$env:CODEX_VOICE_GAIN
     $adjusted = $null
     try {
@@ -79,20 +85,88 @@ function Play-VoiceAudio($audio) {
     }
 }
 
-function Play-Announcement($audio) {
-    if (Test-VoiceViewed) { return }
-    if (!(Play-VoiceAudio $audio)) { return }
-    if ($env:CODEX_VOICE_TEST) { return }
-    $latest = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement.wav'
+function Play-TitledAudio($audio) {
+    $playing = Join-Path $env:CODEX_VOICE_DIRECTORY 'playing-title.txt'
+    $pause = $null
+    $pauseName = ''
+    $published = $false
+    try {
+        $runtime = Join-Path $env:CODEX_VOICE_DIRECTORY 'desktop-pet\VoicePlayer.exe'
+        if (Test-Path -LiteralPath $runtime) {
+            $pauseName = 'Local\SessionBellPause-' + [guid]::NewGuid().ToString('N')
+            $pause = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $pauseName)
+        }
+        $title = $env:CODEX_VOICE_TITLE
+        if (!$title) { $title = 'SessionBell' }
+        try {
+            [IO.File]::WriteAllLines($playing, [string[]]@([string]$PID, $title, $pauseName))
+            $published = $true
+        } catch {}
+        return (Play-VoiceAudio $audio $pauseName)
+    } finally {
+        if ($published) { try { [IO.File]::Delete($playing) } catch {} }
+        if ($pause) { $pause.Dispose() }
+    }
+}
+
+function Read-ReplayTitle($audio) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($audio))
+    try {
+        $stream = $reader.BaseStream
+        if ($stream.Length -lt 12 -or [Text.Encoding]::ASCII.GetString($reader.ReadBytes(4)) -cne 'RIFF') { return }
+        $stream.Position = 8
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(4)) -cne 'WAVE') { return }
+        while ($stream.Position + 8 -le $stream.Length) {
+            $tag = [Text.Encoding]::ASCII.GetString($reader.ReadBytes(4))
+            $size = $reader.ReadUInt32()
+            if ($stream.Position + $size -gt $stream.Length) { return }
+            if ($tag -ceq 'sbtl' -and $size -le 16384) {
+                return [Text.Encoding]::UTF8.GetString($reader.ReadBytes([int]$size)).Trim()
+            }
+            $stream.Position += $size + ($size % 2)
+        }
+    } finally {
+        $reader.Dispose()
+    }
+}
+
+function Save-ReplayAudio($audio, $latest, $title) {
     $stage = $latest + '.' + [guid]::NewGuid() + '.tmp'
+    $backup = $stage + '.bak'
     try {
         [IO.File]::Copy($audio, $stage)
-        if ([IO.File]::Exists($latest)) { [IO.File]::Replace($stage, $latest, $null) }
+        # A private RIFF chunk keeps the cached speech and its UTF-8 title in one file.
+        $bytes = [Text.Encoding]::UTF8.GetBytes($title)
+        $writer = [IO.BinaryWriter]::new([IO.File]::Open($stage, [IO.FileMode]::Open, [IO.FileAccess]::Write))
+        try {
+            $stream = $writer.BaseStream
+            $stream.Position = $stream.Length
+            if ($stream.Position % 2) { $writer.Write([byte]0) }
+            $writer.Write([Text.Encoding]::ASCII.GetBytes('sbtl'))
+            $writer.Write([uint32]$bytes.Length)
+            $writer.Write($bytes)
+            if ($bytes.Length % 2) { $writer.Write([byte]0) }
+            $stream.Position = 4
+            $writer.Write([uint32]($stream.Length - 8))
+        } finally {
+            $writer.Dispose()
+        }
+        if ([IO.File]::Exists($latest)) { [IO.File]::Replace($stage, $latest, $backup) }
         else { [IO.File]::Move($stage, $latest) }
+    } finally {
+        foreach ($path in @($stage, $backup)) { try { [IO.File]::Delete($path) } catch {} }
+    }
+}
+
+function Play-Announcement($audio) {
+    if (Test-VoiceShouldSkip) { return }
+    if (!(Play-TitledAudio $audio)) { return }
+    if ($env:CODEX_VOICE_TEST) { return }
+    $latest = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement.wav'
+    try {
+        Save-ReplayAudio $audio $latest $env:CODEX_VOICE_TITLE
     } catch {
         [Console]::Error.WriteLine('Could not save the last voice announcement.')
-    } finally {
-        try { [IO.File]::Delete($stage) } catch {}
     }
 }
 
@@ -105,20 +179,32 @@ function Invoke-NeuralSpeech($engineDirectory, $modelRelativePath) {
     }
 
     $audio = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-voice-" + [guid]::NewGuid() + '.wav')
+    $stdout = $audio + '.out'
+    $stderr = $audio + '.err'
+    $synthesis = $null
     try {
-        $ErrorActionPreference = 'Continue'
-        & $python $script $audio 2>&1 | ForEach-Object {
-            if ($env:CODEX_VOICE_TEST) { [Console]::Error.WriteLine([string]$_) }
+        $synthesis = Start-Process -FilePath $python -ArgumentList @(('"' + $script + '"'), ('"' + $audio + '"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+        # Retain the process handle so Windows PowerShell can read the exit code after it exits.
+        [void]$synthesis.Handle
+        if (!$synthesis.WaitForExit(135000)) {
+            Stop-Process -InputObject $synthesis -ErrorAction SilentlyContinue
+            [void]$synthesis.WaitForExit(5000)
+            if ($env:CODEX_VOICE_TEST) { [Console]::Error.WriteLine('Local voice synthesis timed out.') }
+            return $false
         }
-        $ErrorActionPreference = 'Stop'
-        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $audio)) { return $false }
+        if ($env:CODEX_VOICE_TEST) {
+            Get-Content -LiteralPath $stderr,$stdout -Tail 16 -ErrorAction SilentlyContinue |
+                ForEach-Object { [Console]::Error.WriteLine([string]$_) }
+        }
+        if ($synthesis.ExitCode -ne 0 -or !(Test-Path -LiteralPath $audio -PathType Leaf)) { return $false }
         Play-Announcement $audio
         return $true
     } catch {
         if ($env:CODEX_VOICE_TEST) { [Console]::Error.WriteLine($_.Exception.Message) }
         return $false
     } finally {
-        [System.IO.File]::Delete($audio)
+        if ($synthesis) { $synthesis.Dispose() }
+        foreach ($path in @($audio,$stdout,$stderr)) { try { [IO.File]::Delete($path) } catch {} }
     }
 }
 
@@ -130,9 +216,15 @@ try {
     if ($env:CODEX_VOICE_REPLAY -eq '1') {
         $latest = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement.wav'
         if (!(Test-Path -LiteralPath $latest)) { exit 3 }
-        Play-VoiceAudio $latest | Out-Null
+        $titlePath = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement-title.txt'
+        try { $env:CODEX_VOICE_TITLE = Read-ReplayTitle $latest } catch {}
+        if (!$env:CODEX_VOICE_TITLE) {
+            try { $env:CODEX_VOICE_TITLE = [IO.File]::ReadAllText($titlePath).Trim() } catch {}
+        }
+        if (!(Play-TitledAudio $latest)) { exit 4 }
         return
     }
+    if (Test-VoiceShouldSkip) { return }
     $preferredDirectory = Join-Path $env:CODEX_VOICE_DIRECTORY 'model-auditions'
     if ($env:CODEX_VOICE_ENGINE -eq 'FireRedTTS3') {
         $preferredModel = 'models\FireRedTTS3-Instruct-GGUF\fireredtts3-instruct-q8_0.gguf'
@@ -168,7 +260,7 @@ try {
             $speaker.SetOutputToNull()
             Play-Announcement $audio
         } catch {
-            if (Test-VoiceViewed) { return }
+            if (Test-VoiceShouldSkip) { return }
             $speaker.SetOutputToDefaultAudioDevice()
             $speaker.Volume = [Math]::Min(100, [int]$env:CODEX_VOICE_GAIN)
             $speaker.Speak($env:CODEX_VOICE_SENTENCE)
@@ -246,7 +338,7 @@ async function findTitle(indexPath, threadId) {
             // `name` is the session name. `title` can contain the first prompt.
             try {
                 const { DatabaseSync } = require('node:sqlite');
-                const state = new DatabaseSync(statePath, { readOnly: true });
+                const state = new DatabaseSync(statePath, { readOnly: true, timeout: 350 });
                 try {
                     const name = cleanTitle(state.prepare('SELECT name FROM threads WHERE id = ?').get(threadId)?.name);
                     if (name) return name;
@@ -269,7 +361,7 @@ async function hasReadTurn(indexPath, threadId, turnId) {
         const stateFile = latestDatabase(entries, 'state');
         if (!stateFile) return false;
         const { DatabaseSync } = require('node:sqlite');
-        const state = new DatabaseSync(join(directory, stateFile), { readOnly: true });
+        const state = new DatabaseSync(join(directory, stateFile), { readOnly: true, timeout: 350 });
         let receipt;
         try {
             receipt = state.prepare('SELECT first_unread_turn, last_published_turn FROM thread_read_receipts WHERE thread_id = ?').get(threadId);
@@ -281,7 +373,7 @@ async function hasReadTurn(indexPath, threadId, turnId) {
         const boundary = receipt.first_unread_turn ?? receipt.last_published_turn;
         const historyFile = latestDatabase(entries, 'thread_history');
         if (!historyFile) return false;
-        const history = new DatabaseSync(join(directory, historyFile), { readOnly: true });
+        const history = new DatabaseSync(join(directory, historyFile), { readOnly: true, timeout: 350 });
         try {
             const order = history.prepare('SELECT rollout_ordinal FROM thread_turns WHERE thread_id = ? AND turn_id = ?');
             const target = order.get(threadId, turnId);
@@ -289,6 +381,104 @@ async function hasReadTurn(indexPath, threadId, turnId) {
             return Boolean(target && seenThrough && target.rollout_ordinal < seenThrough.rollout_ordinal);
         } finally { history.close(); }
     } catch { return false; }
+}
+
+async function openCodexDatabase(indexPath, prefix) {
+    const directory = dirname(indexPath);
+    const database = latestDatabase(await readdir(directory), prefix);
+    if (!database) return null;
+    const { DatabaseSync } = require('node:sqlite');
+    return new DatabaseSync(join(directory, database), { readOnly: true, timeout: 350 });
+}
+
+async function readGoal(indexPath, threadId) {
+    const goals = await openCodexDatabase(indexPath, 'goals');
+    if (!goals) return null;
+    try {
+        return goals.prepare('SELECT goal_id AS id, status FROM thread_goals WHERE thread_id = ?').get(threadId);
+    } finally { goals.close(); }
+}
+
+function notificationKey({ indexPath, threadId, turnId }) {
+    return turnId ? `${indexPath.toLowerCase()}\0${threadId}\0${turnId}` : null;
+}
+
+function hasReplyRequest(message) {
+    return typeof message === 'string' && message.trim().split(/\r?\n/u).slice(-4)
+        .some(line => !/^\s*(?:>|#|`)/u.test(line) && requestsReply(line));
+}
+
+function requestsReply(summary) {
+    return /(?:(?:需要|等待)(?:你|您)(?:先)?|请(?:你|您)?(?:先)?)(?:回复|答复|确认|选择|提供|批准|授权)|\b(?:need (?:you|your) (?:to (?:reply|answer|confirm|choose|provide|approve)|input|confirmation)|waiting for your (?:reply|answer|confirmation)|please (?:reply|answer|confirm|choose|approve))\b/iu.test(summary || '');
+}
+
+async function workState(indexPath, threadId, turnId) {
+    const busy = { unfinished: true };
+    if (!indexPath || !threadIdPattern.test(threadId || '')) return busy;
+    try {
+        const directory = dirname(indexPath);
+        const entries = await readdir(directory);
+        const queueFile = latestDatabase(entries, 'queue');
+        const historyFile = latestDatabase(entries, 'thread_history');
+        const { DatabaseSync } = require('node:sqlite');
+        let storageThread = threadId;
+        if (historyFile && turnIdPattern.test(turnId || '')) {
+            const history = new DatabaseSync(join(directory, historyFile), { readOnly: true, timeout: 350 });
+            try {
+                const columns = 'thread_id AS threadId, rollout_ordinal AS ordinal, status';
+                let finished = history.prepare(`
+                    SELECT ${columns} FROM thread_turns WHERE thread_id = ? AND turn_id = ?
+                `).get(threadId, turnId);
+                if (!finished && threadIdPattern.test(turnId)) {
+                    // A linked chat can store its turns under a different history thread.
+                    const matches = history.prepare(`
+                        SELECT ${columns} FROM thread_turns WHERE turn_id = ? LIMIT 2
+                    `).all(turnId);
+                    if (matches.length === 1) finished = matches[0];
+                }
+                if (finished) {
+                    storageThread = finished.threadId;
+                    if (finished.status === 'inProgress') return busy;
+                    // A new root turn or a running continuation supersedes the reported result.
+                    const newer = history.prepare(`
+                        SELECT 1 FROM thread_turns
+                        WHERE thread_id = ? AND rollout_ordinal > ?
+                            AND (status = 'inProgress' OR root_turn_id IS NULL OR root_turn_id = turn_id OR first_user_item_id IS NOT NULL)
+                        LIMIT 1
+                    `).get(storageThread, finished.ordinal);
+                    if (newer) return busy;
+                }
+            } finally { history.close(); }
+        }
+
+        let revision = '';
+        if (queueFile) {
+            const queue = new DatabaseSync(join(directory, queueFile), { readOnly: true, timeout: 350 });
+            try {
+                queue.exec('BEGIN');
+                if (queue.prepare('SELECT 1 FROM queued_items WHERE thread_id IN (?, ?) LIMIT 1').get(threadId, storageThread))
+                    return busy;
+                if (queue.prepare("SELECT 1 FROM sqlite_master WHERE name = 'queued_thread_revisions' AND type = 'table'").get()) {
+                    revision = queue.prepare(`
+                        SELECT revision FROM queued_thread_revisions WHERE thread_id IN (?, ?) ORDER BY thread_id
+                    `).all(threadId, storageThread).map(row => row.revision).join(',');
+                }
+            } finally { queue.close(); }
+        }
+        return { unfinished: false, revision };
+    } catch {
+        // A present but unreadable work queue is not evidence that the thread is idle.
+        return busy;
+    }
+}
+
+async function shouldSkipAnnouncement(indexPath, threadId, turnId, duringPlayback = false) {
+    if ((await workState(indexPath, threadId, turnId)).unfinished) return true;
+    if (duringPlayback) {
+        const stopOnRead = (await readFile(join(__dirname, 'stop-on-read.txt'), 'utf8').catch(() => '')).trim();
+        if (stopOnRead === '0') return false;
+    }
+    return hasReadTurn(indexPath, threadId, turnId);
 }
 
 function run(executable, args, options) {
@@ -319,23 +509,52 @@ function playSpeech(volume, options, test = false) {
             CODEX_VOICE_VOLUME: '100',
             CODEX_VOICE_GAIN: String(volume),
             CODEX_VOICE_REPLAY: '',
-            CODEX_VOICE_READ_TURN: '',
+            CODEX_VOICE_TITLE: '',
+            CODEX_VOICE_TURN: '',
             ...options,
         },
     });
 }
 
-async function speak({ indexPath, threadId, turnId, summary }, mode) {
+async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, needsReply }, mode, handled) {
     const test = mode === '--preview' || mode === '--speak-test';
     const volume = await readVolume();
     if (mode === '--speak-test') process.stdout.write(`Volume: ${volume}\n`);
-    if (volume === 0 && mode !== '--preview') return;
+    if (volume === 0 && mode === '--speak-test') return;
 
     const index = indexPath || defaultIndex;
-    if (!test && await hasReadTurn(index, threadId, turnId)) return;
+    const key = notificationKey({ indexPath: index, threadId, turnId });
+    if (!test && key && handled?.has(key)) return;
+    if (!test) {
+        const initial = await workState(index, threadId, turnId);
+        if (initial.unfinished || await hasReadTurn(index, threadId, turnId)) return;
+        // Queue and history are published separately. Wait through handoff and discard stale completions.
+        await delay(1800);
+        const settled = await workState(index, threadId, turnId);
+        if (settled.unfinished || settled.revision !== initial.revision || await hasReadTurn(index, threadId, turnId)) return;
+        const goal = await readGoal(index, threadId).catch(() => null);
+        if (blockedGoalId) {
+            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return;
+        } else if (goal?.status === 'active' || goal?.status === 'paused' || goal?.status === 'blocked') {
+            const summaryAsks = requestsReply(summary);
+            if (!needsReply && !summaryAsks) return;
+            if (goal.status === 'blocked') blockedGoalId = goal.id;
+            if (!summaryAsks) summary = `${summary ? summary + ' ' : ''}需要你回复后才能继续。`;
+        }
+    }
     const indexedTitle = await findTitle(index, threadId.toLowerCase());
     if (!indexedTitle) return;
     const title = indexedTitle.replace(/^\[[^\[\]]+\]\s*/, '') || indexedTitle;
+    if (!test) {
+        if (await shouldSkipAnnouncement(index, threadId, turnId)) return;
+        if (key) handled?.set(key, Date.now());
+        if (turnIdPattern.test(turnId || '')) {
+            await saveUnreadTitle({ indexPath: index, threadId, turnId, title, blockedGoalId }).catch(() => {
+                process.stderr.write('Could not save the unread Codex session title.\n');
+            });
+        }
+        if (volume === 0) return;
+    }
     const requestedStyle = (await readFile(join(__dirname, 'style.txt'), 'utf8').catch(() => '')).trim();
     const style = ['温柔', '轻快', '沉稳'].includes(requestedStyle) ? requestedStyle : '温柔';
     const sentence = `${title.replace(/[。！？.!?]+$/u, '')}。${cleanTitle(summary) || '本轮结束。'}`;
@@ -348,50 +567,241 @@ async function speak({ indexPath, threadId, turnId, summary }, mode) {
     await playSpeech(volume, {
         CODEX_VOICE_ENGINE: engine,
         CODEX_VOICE_SENTENCE: sentence,
+        CODEX_VOICE_TITLE: title,
         CODEX_VOICE_STYLE: style,
-        ...(!test && turnId ? {
+        ...(!test ? {
             CODEX_VOICE_NODE: process.execPath,
             CODEX_VOICE_SCRIPT: __filename,
             CODEX_VOICE_INDEX: index,
             CODEX_VOICE_THREAD: threadId,
-            CODEX_VOICE_READ_TURN: turnId,
+            CODEX_VOICE_TURN: turnId || '-',
         } : {}),
     }, test);
 }
 
-function workerAvailable() {
+function workerState() {
     return new Promise(resolve => {
         const socket = createConnection(workerPipe);
-        socket.once('connect', () => { socket.destroy(); resolve(true); });
-        socket.once('error', () => resolve(false));
-        socket.setTimeout(250, () => { socket.destroy(); resolve(false); });
+        let connected = false;
+        const finish = state => { socket.destroy(); resolve(state); };
+        socket.once('connect', () => { connected = true; });
+        socket.once('data', data => finish(data.toString() === 'ready' ? 'ready' : 'waiting'));
+        socket.once('end', () => finish(connected ? 'waiting' : 'stopped'));
+        socket.once('error', () => finish(connected ? 'waiting' : 'stopped'));
+        socket.setTimeout(250, () => finish(connected ? 'waiting' : 'stopped'));
     });
 }
 
 async function startWorker() {
-    if (await workerAvailable()) return;
-    const worker = spawn(process.execPath, [__filename, '--worker'], {
+    if (await workerState() !== 'stopped') return;
+    let startError;
+    const worker = spawn(process.execPath, ['--no-warnings', __filename, '--worker'], {
         detached: true, stdio: 'ignore', windowsHide: true, cwd: __dirname,
     });
-    worker.on('error', () => {});
+    worker.once('error', error => { startError = error; });
     worker.unref();
+    for (let attempt = 0; attempt < 20; attempt++) {
+        if (startError) throw startError;
+        if (await workerState() !== 'stopped') return;
+        await delay(100);
+    }
+    throw new Error('Voice worker did not start.');
 }
 
-async function enqueue(job) {
-    await mkdir(queueDirectory, { recursive: true });
-    const path = join(queueDirectory, `${Date.now()}-${randomUUID()}`);
-    const temporary = `${path}.tmp`;
+async function writeAtomically(path, contents) {
+    const temporary = `${path}.${randomUUID()}.tmp`;
     try {
-        await writeFile(temporary, JSON.stringify(job), { flag: 'wx' });
-        await rename(temporary, `${path}.json`);
+        await writeFile(temporary, contents, { flag: 'wx' });
+        await rename(temporary, path);
     } catch (error) {
         await unlink(temporary).catch(() => {});
         throw error;
     }
 }
 
+async function enqueue(job) {
+    await mkdir(queueDirectory, { recursive: true });
+    await writeAtomically(join(queueDirectory, `${Date.now()}-${randomUUID()}.json`), JSON.stringify(job));
+}
+
+async function saveUnreadTitle(entry) {
+    await mkdir(unreadDirectory, { recursive: true });
+    await writeAtomically(join(unreadDirectory, `${Date.now()}-${randomUUID()}.json`), JSON.stringify(entry));
+}
+
+async function newestUnreadTitle() {
+    const names = await readdir(unreadDirectory).catch(error => {
+        if (error.code === 'ENOENT') return [];
+        throw error;
+    });
+    const seenThreads = new Set();
+    let title = '';
+    for (const name of names.filter(item => /^\d+-[a-f0-9-]+\.json$/.test(item)).sort().reverse()) {
+        const path = join(unreadDirectory, name);
+        const raw = await readFile(path, 'utf8').catch(() => null);
+        if (raw === null) continue;
+        let entry;
+        try { entry = JSON.parse(raw); }
+        catch { /* A damaged record cannot block the other titles. */ }
+        if (!entry || typeof entry.indexPath !== 'string' || !threadIdPattern.test(entry.threadId ?? '')
+            || !turnIdPattern.test(entry.turnId ?? '') || typeof entry.title !== 'string' || !entry.title.trim()) {
+            await unlink(path).catch(() => {});
+            continue;
+        }
+        const thread = `${entry.indexPath}\0${entry.threadId}`;
+        if (seenThreads.has(thread)) {
+            await unlink(path).catch(() => {});
+            continue;
+        }
+        seenThreads.add(thread);
+        let resolved = await hasReadTurn(entry.indexPath, entry.threadId, entry.turnId);
+        if (!resolved && entry.blockedGoalId) {
+            resolved = await readGoal(entry.indexPath, entry.threadId).then(goal =>
+                goal?.id !== entry.blockedGoalId || goal?.status !== 'blocked', () => false);
+        }
+        if (resolved) await unlink(path).catch(() => {});
+        else if (!title) title = entry.title;
+    }
+    return title;
+}
+
+async function watchUnreadTitles() {
+    let displayed;
+    for (;;) {
+        try {
+            const title = await newestUnreadTitle();
+            if (title !== displayed) {
+                await writeAtomically(unreadTitlePath, title);
+                displayed = title;
+            }
+        } catch {
+            // Retry on the next pass if a file was temporarily unavailable.
+        }
+        await delay(750);
+    }
+}
+
+async function watchBlockedGoals(indexPath) {
+    let observed;
+    for (;;) {
+        try {
+            const goals = await openCodexDatabase(indexPath, 'goals');
+            if (goals) {
+                let blocked;
+                try {
+                    blocked = goals.prepare("SELECT goal_id AS id, thread_id AS threadId FROM thread_goals WHERE status = 'blocked'").all();
+                } finally { goals.close(); }
+                const current = new Set(blocked.map(goal => goal.id));
+                if (observed) {
+                    for (const goal of blocked) {
+                        if (observed.has(goal.id) || !threadIdPattern.test(goal.threadId)) continue;
+                        const history = await openCodexDatabase(indexPath, 'thread_history');
+                        if (!history) continue;
+                        let turn;
+                        try {
+                            turn = history.prepare(`
+                                SELECT turn_id AS id, status FROM thread_turns
+                                WHERE thread_id = ? AND (root_turn_id IS NULL OR root_turn_id = turn_id)
+                                ORDER BY rollout_ordinal DESC LIMIT 1
+                            `).get(goal.threadId);
+                        } finally { history.close(); }
+                        if (!turn || !['completed', 'failed', 'interrupted'].includes(turn.status)) continue;
+                        await enqueue({
+                            indexPath, threadId: goal.threadId, turnId: turn.id, blockedGoalId: goal.id,
+                            summary: '持续任务遇到阻塞，请查看需要处理的事项。',
+                        });
+                        observed.add(goal.id);
+                    }
+                    observed = new Set([...observed].filter(id => current.has(id)));
+                } else {
+                    // Existing blockers at startup were not new events.
+                    observed = current;
+                }
+            }
+        } catch {
+            // A busy Codex database is retried without treating it as a state transition.
+        }
+        await delay(1000);
+    }
+}
+
+async function watchCompletedTurns(indexPath, handled) {
+    const started = Math.floor(Date.now() / 1000) - 10;
+    const examined = new Map();
+    for (;;) {
+        const now = Date.now();
+        for (const records of [examined, handled])
+            for (const [key, time] of records)
+                if (time < now - 5 * 60_000) records.delete(key);
+        try {
+            const state = await openCodexDatabase(indexPath, 'state');
+            if (state) {
+                let receipts;
+                try {
+                    receipts = state.prepare(`
+                        SELECT r.thread_id AS threadId, r.last_published_turn AS turnId
+                        FROM thread_read_receipts r LEFT JOIN threads t ON t.id = r.thread_id
+                        WHERE r.first_unread_turn IS NOT NULL AND r.last_published_turn IS NOT NULL
+                            AND COALESCE(t.archived, 0) = 0
+                    `).all();
+                } finally { state.close(); }
+                const history = await openCodexDatabase(indexPath, 'thread_history');
+                if (history) {
+                    try {
+                        const publishedTurn = `
+                            SELECT t.thread_id AS threadId, t.status, t.completed_at AS completedAt, i.item_json AS message
+                            FROM thread_turns t
+                            LEFT JOIN thread_items i ON i.thread_id = t.thread_id AND i.turn_id = t.turn_id
+                                AND i.item_id = t.final_agent_item_id AND i.item_type = 'agentMessage'
+                        `;
+                        const find = history.prepare(`${publishedTurn} WHERE t.thread_id = ? AND t.turn_id = ?`);
+                        const findById = history.prepare(`${publishedTurn} WHERE t.turn_id = ? LIMIT 2`);
+                        const latest = Math.floor(now / 1000) - 2;
+                        const earliest = Math.max(started, latest - 120);
+                        for (const receipt of receipts) {
+                            if (!threadIdPattern.test(receipt.threadId) || !turnIdPattern.test(receipt.turnId)) continue;
+                            const job = { indexPath, ...receipt };
+                            const key = notificationKey(job);
+                            if (examined.has(key) || handled.has(key)) continue;
+                            let turn = find.get(job.threadId, job.turnId);
+                            if (!turn && threadIdPattern.test(job.turnId)) {
+                                // A linked chat can publish a receipt for a turn stored under another local thread.
+                                const matches = findById.all(job.turnId);
+                                if (matches.length === 1) turn = matches[0];
+                            }
+                            if (!turn || !turn.completedAt || turn.completedAt > latest) continue;
+                            if (turn.status !== 'completed' || turn.completedAt < earliest) {
+                                examined.set(key, now);
+                                continue;
+                            }
+                            if (!turn.message) continue;
+                            let message;
+                            try { message = JSON.parse(turn.message); }
+                            catch { examined.set(key, now); continue; }
+                            const body = typeof message.text === 'string' ? message.text : '';
+                            await enqueue({
+                                ...job,
+                                summary: readSpokenSummary(body),
+                                needsReply: hasReplyRequest(body) || (Array.isArray(message.questions) && message.questions.length > 0),
+                            });
+                            examined.set(key, now);
+                        }
+                    } finally { history.close(); }
+                }
+            }
+        } catch {
+            // The next pass retries if Codex is publishing a turn or its schema is unavailable.
+        }
+        await delay(1250);
+    }
+}
+
 async function workQueue() {
-    const listener = createServer(socket => socket.destroy());
+    let queueReady = false;
+    const listener = createServer(socket => {
+        socket.on('error', () => {});
+        socket.end(queueReady ? 'ready' : 'waiting');
+    });
     try {
         await new Promise((resolve, reject) => {
             listener.once('error', reject);
@@ -402,15 +812,29 @@ async function workQueue() {
         throw error;
     }
 
-    await mkdir(queueDirectory, { recursive: true });
+    const handled = new Map();
+    void watchUnreadTitles();
+    void watchBlockedGoals(defaultIndex);
+    void watchCompletedTurns(defaultIndex, handled);
     for (;;) {
-        const entries = await readdir(queueDirectory);
+        let entries;
+        try {
+            await mkdir(queueDirectory, { recursive: true });
+            entries = await readdir(queueDirectory);
+            queueReady = true;
+        } catch {
+            queueReady = false;
+            await delay(500);
+            continue;
+        }
         for (const name of entries.filter(item => /^\d+-[a-f0-9-]+\.json$/.test(item)).sort()) {
             const path = join(queueDirectory, name);
+            const raw = await readFile(path, 'utf8').catch(() => null);
+            if (raw === null) continue;
             try {
-                const job = JSON.parse(await readFile(path, 'utf8'));
+                const job = JSON.parse(raw);
                 if (typeof job?.indexPath === 'string' && threadIdPattern.test(job?.threadId ?? '')) {
-                    await speak(job);
+                    await speak(job, undefined, handled);
                 }
             } catch {
                 process.stderr.write('Codex voice queue item failed.\n');
@@ -423,6 +847,10 @@ async function workQueue() {
 
 async function main(args) {
     const mode = args[0];
+    if (mode === '--should-skip' || mode === '--should-stop') {
+        process.exitCode = await shouldSkipAnnouncement(args[1], args[2], args[3], mode === '--should-stop') ? 0 : 1;
+        return;
+    }
     if (mode === '--is-read') {
         process.exitCode = await hasReadTurn(args[1], args[2], args[3]) ? 0 : 1;
         return;
@@ -435,9 +863,10 @@ async function main(args) {
     if (mode === '--worker') return workQueue();
     if (mode === '--start-worker') return startWorker();
     if (mode === '--status') {
-        const ready = await workerAvailable();
-        process.stdout.write(ready ? 'Voice worker ready.\n' : 'Voice worker stopped.\n');
-        process.exitCode = ready ? 0 : 1;
+        const state = await workerState();
+        const detail = state === 'waiting' ? 'waiting for the queue' : state;
+        process.stdout.write(`Voice worker ${detail}.\n`);
+        process.exitCode = state === 'ready' ? 0 : 1;
         return;
     }
 
@@ -463,6 +892,7 @@ async function main(args) {
         threadId: threadId.toLowerCase(),
         turnId: typeof event['turn-id'] === 'string' && turnIdPattern.test(event['turn-id']) ? event['turn-id'] : undefined,
         summary: readSpokenSummary(event['last-assistant-message']),
+        needsReply: hasReplyRequest(event['last-assistant-message']),
     };
     if (test) return speak(job, mode);
 

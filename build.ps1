@@ -32,6 +32,12 @@ foreach ($relative in 'notify.cjs', 'LICENSE', 'model-auditions/speak.py', 'qwen
 }
 [IO.File]::WriteAllText((Join-Path $OutputDirectory 'node-path.txt'), $NodePath, [Text.UTF8Encoding]::new($false))
 
+$opacity = Join-Path $OutputDirectory 'opacity.txt'
+if (!(Test-Path -LiteralPath $opacity)) { [IO.File]::WriteAllText($opacity, '80' + [Environment]::NewLine) }
+
+$stopOnRead = Join-Path $OutputDirectory 'stop-on-read.txt'
+if (!(Test-Path -LiteralPath $stopOnRead)) { [IO.File]::WriteAllText($stopOnRead, '1' + [Environment]::NewLine) }
+
 $notify = Join-Path $OutputDirectory 'notify.cjs'
 Write-Output "Open $pet to launch SessionBell."
 Write-Output ('notify = ' + (ConvertTo-Json -InputObject @($NodePath, $notify) -Compress))

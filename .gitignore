@@ -12,10 +12,16 @@
 *.log
 __pycache__/
 /queue/
+/unread/
+/unread-title.txt
+/opacity.txt
+/stop-on-read.txt
 **/venv/
 **/models/
 /node-path.txt
 /volume.txt
 /engine.txt
 /style.txt
+/playing-title.txt
+/last-announcement-title.txt
 **/reference.txt

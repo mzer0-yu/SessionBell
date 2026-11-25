@@ -16,31 +16,32 @@ internal static class VoicePlayer
 
     private static int Main(string[] args)
     {
-        if (args.Length != 2 && args.Length != 3) return 1;
+        if (args.Length < 2 || args.Length > 4) return 1;
         try
         {
-            using (var stop = args.Length == 3 ? EventWaitHandle.OpenExisting(args[2]) : null)
+            using (var stop = args.Length >= 3 ? EventWaitHandle.OpenExisting(args[2]) : null)
+            using (var pause = args.Length == 4 ? EventWaitHandle.OpenExisting(args[3]) : null)
             using (var reader = new BinaryReader(File.OpenRead(args[0])))
-                Play(reader, args[1], stop);
+                Play(reader, args[1], stop, pause);
             return 0;
         }
         catch (Exception error)
         {
             Console.Error.WriteLine(error.Message);
-            return 1;
+            return error is InvalidDataException || error is EndOfStreamException ? 2 : 1;
         }
     }
 
-    private static void Play(BinaryReader reader, string volumeFile, EventWaitHandle stop)
+    private static void Play(BinaryReader reader, string volumeFile, EventWaitHandle stop, EventWaitHandle pause)
     {
         WaveFormat format;
         long dataLength = ReadWave(reader, out format);
-        if (dataLength == 0) return;
+        if (dataLength == 0) throw new InvalidDataException("The voice recording has no audio samples.");
         if (dataLength > MaxAudioBytes) throw new InvalidDataException("Voice announcement is too long.");
         short[] audio = ReadPlaybackAudio(reader, (int)(dataLength / sizeof(short)), format.Channels, (int)format.SampleRate);
         float[] ceiling = BuildGainCeiling(audio, format.Channels, (int)format.SampleRate);
         using (var completed = new AutoResetEvent(false))
-            PlayBuffers(audio, format, volumeFile, ceiling, completed, stop);
+            PlayBuffers(audio, format, volumeFile, ceiling, completed, stop, pause);
     }
 
     private static short[] ReadPlaybackAudio(BinaryReader reader, int sampleCount, int channels, int sampleRate)
@@ -62,7 +63,7 @@ internal static class VoicePlayer
     }
 
     private static void PlayBuffers(short[] audio, WaveFormat format, string volumeFile, float[] ceiling,
-        AutoResetEvent completed, EventWaitHandle stop)
+        AutoResetEvent completed, EventWaitHandle stop, EventWaitHandle pause)
     {
         IntPtr device;
         Check(waveOutOpen(out device, uint.MaxValue, ref format, completed.SafeWaitHandle.DangerousGetHandle(),
@@ -80,10 +81,11 @@ internal static class VoicePlayer
             double gain = preferred / 100.0;
             int next = 0;
             bool started = false;
+            Func<bool> waitForResume = () => WaitForResume(device, pause, stop, started);
             for (int offset = 0; offset < audio.Length;)
             {
                 OutputBuffer buffer = buffers[next];
-                buffer.Wait(completed);
+                if (!buffer.Wait(completed, waitForResume)) return;
                 bool stopping = stop != null && stop.WaitOne(0);
                 if (stopping && !started) return;
                 int count = Math.Min(samples.Length, audio.Length - offset);
@@ -102,7 +104,8 @@ internal static class VoicePlayer
                     started = true;
                 }
             }
-            foreach (var buffer in buffers) buffer.Wait(completed);
+            foreach (var buffer in buffers)
+                if (!buffer.Wait(completed, waitForResume)) return;
             drained = true;
         }
         finally
@@ -111,6 +114,17 @@ internal static class VoicePlayer
             foreach (var buffer in buffers) if (buffer != null) buffer.Dispose();
             waveOutClose(device);
         }
+    }
+
+    private static bool WaitForResume(IntPtr device, EventWaitHandle pause, EventWaitHandle stop, bool started)
+    {
+        if (pause == null || !pause.WaitOne(0)) return true;
+        if (started) Check(waveOutPause(device));
+        while (pause.WaitOne(0))
+            if (stop.WaitOne(25)) return false;
+        if (stop.WaitOne(0)) return false;
+        if (started) Check(waveOutRestart(device));
+        return true;
     }
 
     private static void FadeStop(short[] samples, int count, int channels, int sampleRate)
@@ -251,16 +265,22 @@ internal static class VoicePlayer
             get { return queued && (((WaveHeader)Marshal.PtrToStructure(header, typeof(WaveHeader))).Flags & Done) == 0; }
         }
 
-        public void Wait(AutoResetEvent completed)
+        public bool Wait(AutoResetEvent completed, Func<bool> waitForResume)
         {
-            int started = Environment.TickCount;
-            while (Pending)
+            int remaining = 5000;
+            for (;;)
             {
-                int remaining = 5000 - unchecked(Environment.TickCount - started);
-                if (remaining <= 0 || (!completed.WaitOne(remaining) && Pending))
-                    throw new IOException("The audio device stopped responding.");
+                if (!waitForResume()) return false;
+                if (!Pending)
+                {
+                    queued = false;
+                    return true;
+                }
+                int started = Environment.TickCount;
+                completed.WaitOne(25);
+                remaining -= unchecked(Environment.TickCount - started);
+                if (remaining <= 0 && Pending) throw new IOException("The audio device stopped responding.");
             }
-            queued = false;
         }
 
         public void Queue(short[] samples)
