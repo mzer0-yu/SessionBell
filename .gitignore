@@ -14,8 +14,11 @@ __pycache__/
 /queue/
 /unread/
 /unread-title.txt
+/handled-turns.json
+/announcement-diagnostics.json
 /opacity.txt
 /stop-on-read.txt
+/read-stop.txt
 **/venv/
 **/models/
 /node-path.txt

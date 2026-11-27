@@ -45,12 +45,15 @@ test('only identified standalone Codex threads produce notifications', { skip: p
         assert.equal(result.status, 0, result.stderr?.toString());
     }
 
-    function playbackCheck(mode, threadId, turnId, goalId = '-') {
-        const result = spawnSync(process.execPath, ['--no-warnings', script, mode, index, threadId, turnId, goalId], {
+    function playbackCheck(mode, threadId, turnId, goalId = '-', reportFade = false) {
+        const args = ['--no-warnings', script, mode, index, threadId, turnId, goalId];
+        if (reportFade) args.push('--fade');
+        const result = spawnSync(process.execPath, args, {
             env, windowsHide: true,
         });
         assert.equal(result.stderr?.toString(), '');
         assert.ok(result.status === 0 || result.status === 1);
+        if (reportFade) return result.status === 0 ? result.stdout.toString() : null;
         return result.status === 0;
     }
 
@@ -124,10 +127,17 @@ test('only identified standalone Codex threads produce notifications', { skip: p
                 .run('queue-delayed', parent);
             await waitFor('recovered notification clears when read', () => display() === '');
             assert.equal(playbackCheck('--should-skip', parent, 'queue-delayed'), true);
+            const fade = mode => playbackCheck(mode, parent, 'queue-delayed', '-', true);
+            assert.equal(fade('--should-stop'), '500');
             fs.writeFileSync(path.join(root, 'stop-on-read.txt'), '0');
             assert.equal(playbackCheck('--should-stop', parent, 'queue-delayed'), false);
+            for (const setting of ['0', '500', '1000', 'continue']) {
+                fs.writeFileSync(path.join(root, 'read-stop.txt'), setting);
+                assert.equal(fade('--should-stop'), setting === 'continue' ? null : setting);
+                assert.equal(fade('--should-skip'), '0');
+            }
             queueState.prepare('INSERT INTO queued_items VALUES (?)').run(parent);
-            assert.equal(playbackCheck('--should-stop', parent, 'queue-delayed'), true);
+            assert.equal(fade('--should-stop'), '12');
             send(parent, 'intermediate');
             await waitFor('intermediate completion is consumed silently', () => fs.readdirSync(queue).length === 0);
             assert.equal(display(), '');

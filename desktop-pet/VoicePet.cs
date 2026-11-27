@@ -21,9 +21,17 @@ internal static class VoicePet
         Application.SetCompatibleTextRenderingDefault(false);
         if (args.Length == 3 && args[0] == "--self-test")
         {
-            using (var pet = new PetWindow(args[1]))
-                pet.VerifyControls(args[2]);
-            return 0;
+            try
+            {
+                using (var pet = new PetWindow(args[1], registerTray: false))
+                    pet.VerifyControls(args[2]);
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                return 1;
+            }
         }
 
         var directory = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, ".."));
@@ -103,10 +111,15 @@ internal sealed class VoiceVolume
 
     public void Write(int volume)
     {
-        string temporary = Path.Combine(Path.GetDirectoryName(path), ".pet-volume-" + Guid.NewGuid().ToString("N") + ".tmp");
+        WriteSetting(path, volume.ToString(CultureInfo.InvariantCulture));
+    }
+
+    internal static void WriteSetting(string path, string value)
+    {
+        string temporary = Path.Combine(Path.GetDirectoryName(path), ".pet-setting-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
-            File.WriteAllText(temporary, volume.ToString(CultureInfo.InvariantCulture) + "\n", new UTF8Encoding(false));
+            File.WriteAllText(temporary, value + "\n", new UTF8Encoding(false));
             if (File.Exists(path)) File.Replace(temporary, path, null);
             else File.Move(temporary, path);
         }
@@ -117,20 +130,25 @@ internal sealed class VoiceVolume
 internal sealed class PetWindow : Form
 {
     private const string AppDisplayName = "SessionBell";
-    private const int IdleWidth = 102;
+    private const int BarWidth = 180;
     private const int BarHeight = 40;
+    private const int BackgroundInset = 3;
     private const int DefaultOpacity = 80;
-    private const string LevelHint = "点击调节播报音量";
+    private const string LevelHint = "按住后左右拖动";
     private readonly VoiceVolume store;
     private readonly VolumeSlider slider;
-    private readonly VolumePopup volumePopup;
-    private readonly PetButton level;
+    private readonly Panel volumeStrip;
+    private readonly VolumeKey level;
     private readonly VolumeButton mute;
-    private readonly Label status;
+    private readonly SessionTitleLabel status;
     private readonly PetButton replay;
     private readonly PetFace face;
     private readonly ToolTip hints;
     private readonly NotifyIcon tray;
+    private readonly Icon trayImage;
+    private readonly ContextMenuStrip widgetMenu;
+    private readonly ContextMenuStrip trayMenu;
+    private bool trayDisposed;
     private readonly System.Windows.Forms.Timer saveTimer;
     private readonly string voiceDirectory;
     private readonly string opacityPath;
@@ -150,11 +168,12 @@ internal sealed class PetWindow : Form
     private bool framePending;
     private bool renderingFrame;
     private int previousVolume = 70;
+    private int stripStartVolume;
     private int windowOpacity = DefaultOpacity;
-    private bool popupFollowsPointer;
-    private readonly Stopwatch popupPointerAway = new Stopwatch();
+    private bool precisionOpen;
+    private bool volumePointerWasInside;
 
-    public PetWindow(string path, EventWaitHandle activate = null, EventWaitHandle shutdown = null)
+    public PetWindow(string path, EventWaitHandle activate = null, EventWaitHandle shutdown = null, bool registerTray = true)
     {
         store = new VoiceVolume(path);
         voiceDirectory = Path.GetDirectoryName(path);
@@ -168,7 +187,7 @@ internal sealed class PetWindow : Form
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
         BackColor = PetTheme.Surface;
-        ClientSize = new Size(IdleWidth, BarHeight);
+        ClientSize = new Size(BarWidth, BarHeight);
         StartPosition = FormStartPosition.Manual;
         Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
         Location = new Point(area.Right - Width - 20, area.Bottom - Height - 20);
@@ -177,12 +196,16 @@ internal sealed class PetWindow : Form
         ShowInTaskbar = false;
 
         face = new PetFace { AccessibleName = AppDisplayName };
-        status = new Label { Text = AppDisplayName, ForeColor = PetTheme.Text, TextAlign = ContentAlignment.MiddleLeft,
-            AutoEllipsis = true };
+        status = new SessionTitleLabel { Text = AppDisplayName, ForeColor = PetTheme.Text };
         slider = new VolumeSlider { AccessibleName = "播报音量", BackColor = PetTheme.Surface };
         mute = new VolumeButton { ForeColor = PetTheme.Accent, BackColor = PetTheme.Surface, Cursor = Cursors.Hand };
-        volumePopup = new VolumePopup(slider, mute);
-        level = new PetButton(PetAction.Volume, "调节播报音量") { TabIndex = 1 };
+        volumeStrip = new Panel { Visible = false, BackColor = PetTheme.Surface };
+        volumeStrip.Controls.AddRange(new Control[] { slider, mute });
+        slider.Invalidated += delegate { QueueFrame(); };
+        mute.Invalidated += delegate { QueueFrame(); };
+        foreach (Control control in new Control[] { this, volumeStrip, slider, mute })
+            control.MouseLeave += delegate { CheckVolumePointer(Cursor.Position); };
+        level = new VolumeKey { TabIndex = 1 };
         replay = new PetButton(PetAction.Replay, "重放上一条播报") { TabIndex = 2 };
         replay.Click += delegate {
             if (replay.Action == PetAction.Replay) ReplayLast();
@@ -191,62 +214,52 @@ internal sealed class PetWindow : Form
         hints = new ToolTip();
         hints.SetToolTip(slider, "播报音量");
         hints.SetToolTip(level, LevelHint);
-        level.Click += delegate {
-            if (volumePopup.Visible) volumePopup.Hide();
-            else ShowVolumePopup();
+        level.Click += delegate { ToggleMute(); };
+        level.AdjustmentChanged += delegate {
+            if (level.IsAdjusting)
+            {
+                stripStartVolume = slider.Value;
+                ShowVolumeStrip();
+            }
+            else if (precisionOpen) slider.Focus();
         };
+        level.TrackMoved += distance => {
+            if (precisionOpen) slider.Value = stripStartVolume + slider.ValueDelta(distance);
+        };
+        level.PrecisionRequested += delegate {
+            if (!Visible) return;
+            ShowVolumeStrip();
+            slider.Focus();
+        };
+        Deactivate += delegate { if (precisionOpen) CloseVolumeStrip(); };
         level.PreviewKeyDown += delegate(object sender, PreviewKeyDownEventArgs e) {
             if (e.KeyCode == Keys.Up || e.KeyCode == Keys.Down) e.IsInputKey = true;
         };
         level.KeyDown += delegate(object sender, KeyEventArgs e) {
-            if (e.KeyCode == Keys.Escape && volumePopup.Visible) {
-                volumePopup.Hide();
-                e.Handled = true;
-                return;
-            }
             if (e.KeyCode != Keys.Up && e.KeyCode != Keys.Down) return;
             slider.Value += e.KeyCode == Keys.Up ? 5 : -5;
             e.Handled = true;
         };
         hints.SetToolTip(replay, "重放上一条播报");
 
-        var trayImage = CreateTrayIcon();
-        var trayMenu = new ContextMenuStrip();
-        var hideItem = trayMenu.Items.Add("收起到系统托盘");
-        hideItem.Name = "hideToTray";
-        hideItem.Click += delegate { Hide(); };
-        var showItem = trayMenu.Items.Add("显示 SessionBell");
-        showItem.Click += delegate { ShowWidget(); };
-        trayMenu.Items.Add(new ToolStripSeparator());
-        trayMenu.Items.Add("退出 SessionBell").Click += delegate { Close(); };
-        trayMenu.Opening += delegate {
-            volumePopup.Hide();
-            hideItem.Visible = Visible;
-            showItem.Visible = !Visible;
-        };
-        trayMenu.Opened += delegate { PositionWidgetMenu(trayMenu); };
-        ContextMenuStrip = trayMenu;
-        tray = new NotifyIcon { Text = AppDisplayName, Icon = trayImage, ContextMenuStrip = trayMenu, Visible = true };
-        tray.MouseClick += delegate(object sender, MouseEventArgs e) {
-            if (e.Button != MouseButtons.Left) return;
-            if (Visible) Hide(); else ShowWidget();
-        };
-
+        widgetMenu = CreateMenu();
+        widgetMenu.Opened += delegate { widgetMenu.Location = PopupLocation(widgetMenu.Size); };
+        ContextMenuStrip = widgetMenu;
         Controls.AddRange(new Control[] { face, status, level, replay });
         foreach (Control control in Controls)
         {
-            control.ContextMenuStrip = trayMenu;
+            control.ContextMenuStrip = widgetMenu;
             control.Invalidated += delegate { QueueFrame(); };
             control.GotFocus += delegate { QueueFrame(); };
             control.LostFocus += delegate { QueueFrame(); };
         }
+        Controls.Add(volumeStrip);
         foreach (Control handle in new Control[] { this, face, status }) handle.MouseDown += BeginDrag;
 
         try { slider.Value = store.Read(); }
         catch (IOException) { slider.Value = 100; hints.SetToolTip(level, "读取播报音量失败"); }
         catch (UnauthorizedAccessException) { slider.Value = 100; hints.SetToolTip(level, "读取播报音量失败"); }
         if (slider.Value > 0) previousVolume = slider.Value;
-        if (slider.Value == 0) status.Text = "已静音";
         UpdateLevel();
 
         saveTimer = new System.Windows.Forms.Timer { Interval = 50 };
@@ -256,10 +269,7 @@ internal sealed class PetWindow : Form
             UpdateLevel();
             if (!saveTimer.Enabled) saveTimer.Start();
         };
-        mute.Click += delegate {
-            slider.Value = slider.Value == 0 ? previousVolume : 0;
-            SaveLevel();
-        };
+        mute.Click += delegate { ToggleMute(); };
         FormClosing += delegate {
             if (saveTimer.Enabled) SaveLevel();
             EventWaitHandle signal;
@@ -275,10 +285,10 @@ internal sealed class PetWindow : Form
             if (Visible)
             {
                 Point pointer = Cursor.Position;
+                CheckVolumePointer(pointer);
                 level.RefreshHover(pointer);
                 replay.RefreshHover(pointer);
             }
-            if (volumePopup.Visible && !slider.Capture) RefreshVolumePopup();
             if (opacityRefresh.ElapsedMilliseconds >= 1000)
             {
                 opacityRefresh.Restart();
@@ -290,17 +300,41 @@ internal sealed class PetWindow : Form
             saveTimer.Dispose();
             refresh.Dispose();
             hints.Dispose();
-            volumePopup.Dispose();
-            tray.Visible = false;
-            tray.Dispose();
-            trayMenu.Dispose();
-            trayImage.Dispose();
             if (titleFont != null) titleFont.Dispose();
             if (hanTitleFont != null) hanTitleFont.Dispose();
             if (valueFont != null) valueFont.Dispose();
             if (replayProcess != null) replayProcess.Dispose();
         };
         refresh.Start();
+
+        if (registerTray)
+        {
+            trayImage = CreateTrayIcon();
+            trayMenu = CreateMenu();
+            tray = new NotifyIcon { Text = AppDisplayName, Icon = trayImage, ContextMenuStrip = trayMenu };
+            tray.MouseClick += delegate(object sender, MouseEventArgs e) {
+                if (e.Button != MouseButtons.Left) return;
+                if (Visible) Hide(); else ShowWidget();
+            };
+            tray.Visible = true;
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && !trayDisposed)
+        {
+            trayDisposed = true;
+            if (tray != null)
+            {
+                tray.Visible = false;
+                tray.Dispose();
+            }
+            if (widgetMenu != null) widgetMenu.Dispose();
+            if (trayMenu != null) trayMenu.Dispose();
+            if (trayImage != null) trayImage.Dispose();
+        }
+        base.Dispose(disposing);
     }
 
     private int ReadOpacity()
@@ -322,79 +356,122 @@ internal sealed class PetWindow : Form
         int value = ReadOpacity();
         if (value == windowOpacity) return;
         windowOpacity = value;
-        if (volumePopup.Visible) volumePopup.UpdateFrame(windowOpacity);
         if (legacyEdges) Opacity = windowOpacity / 100.0;
         else QueueFrame();
     }
 
-    private void ShowVolumePopup()
+    private void ShowVolumeStrip()
     {
-        if (!Visible || volumePopup.Visible || ContextMenuStrip.Visible) return;
+        volumePointerWasInside = Bounds.Contains(Cursor.Position);
+        precisionOpen = true;
         hints.Hide(level);
-        popupPointerAway.Reset();
-        popupFollowsPointer = level.RectangleToScreen(level.ClientRectangle).Contains(Cursor.Position);
-        volumePopup.Size = new Size(Px(145), Px(27));
-        volumePopup.Location = PopupLocation(volumePopup.Size);
-        volumePopup.Show(this);
-        volumePopup.Location = PopupLocation(volumePopup.Size);
-        volumePopup.UpdateFrame(windowOpacity);
+        volumeStrip.BringToFront();
+        volumeStrip.Show();
+        QueueFrame();
     }
 
-    private void RefreshVolumePopup()
+    private void CloseVolumeStrip()
     {
-        var button = level.RectangleToScreen(level.ClientRectangle);
-        var popup = volumePopup.Bounds;
-        var cursor = Cursor.Position;
-        // Allow the pointer to cross the gap between the trigger and the slider.
-        int top = Math.Min(button.Top, popup.Bottom);
-        int bottom = Math.Max(button.Bottom, popup.Top);
-        var corridor = Rectangle.FromLTRB(button.Left, top, button.Right, bottom);
-        if (popup.Contains(cursor) || corridor.Contains(cursor))
+        precisionOpen = false;
+        volumePointerWasInside = false;
+        if (volumeStrip == null || volumeStrip.IsDisposed) return;
+        bool restoreFocus = volumeStrip.ContainsFocus && Visible;
+        volumeStrip.Hide();
+        if (restoreFocus) level.Focus();
+        QueueFrame();
+    }
+
+    private void CheckVolumePointer(Point pointer)
+    {
+        if (!precisionOpen) return;
+        if (Bounds.Contains(pointer)) volumePointerWasInside = true;
+        else if (volumePointerWasInside && !level.IsAdjusting && !slider.Capture) CloseVolumeStrip();
+    }
+
+    protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+    {
+        if (precisionOpen && keyData == Keys.Escape)
         {
-            popupFollowsPointer = true;
-            popupPointerAway.Reset();
+            CloseVolumeStrip();
+            return true;
         }
-        else if (popupFollowsPointer)
-        {
-            if (!popupPointerAway.IsRunning) popupPointerAway.Start();
-            else if (popupPointerAway.ElapsedMilliseconds >= 300) volumePopup.Hide();
-        }
+        return base.ProcessCmdKey(ref message, keyData);
     }
 
     protected override void OnLocationChanged(EventArgs e)
     {
         base.OnLocationChanged(e);
-        if (volumePopup != null && volumePopup.Visible)
-            volumePopup.Location = PopupLocation(volumePopup.Size);
+        PositionPopups();
     }
 
-    private void Reflow()
+    private void PositionPopups()
     {
-        int anchor = Right;
-        var screen = Screen.FromControl(this).WorkingArea;
-        ApplyLayout(dpi);
-        Left = Math.Max(screen.Left, Math.Min(screen.Right - Width, anchor - Width));
+        if (widgetMenu != null && widgetMenu.Visible)
+            widgetMenu.Location = PopupLocation(widgetMenu.Size);
     }
 
-    private void PositionWidgetMenu(ContextMenuStrip menu)
+    private ContextMenuStrip CreateMenu()
     {
-        var source = menu.SourceControl;
-        if (source == null || (source != this && !Contains(source))) return;
-        menu.Location = PopupLocation(menu.Size);
+        var menu = new ContextMenuStrip();
+        var hideItem = menu.Items.Add("收起到系统托盘");
+        hideItem.Name = "hideToTray";
+        hideItem.Click += delegate { Hide(); };
+        var showItem = menu.Items.Add("显示 SessionBell");
+        showItem.Click += delegate { ShowWidget(); };
+        var readStop = new ToolStripMenuItem("已读后怎么处理") { Name = "readStop" };
+        foreach (var choice in new[] {
+            new ToolStripMenuItem("立即停止") { Tag = "0" },
+            new ToolStripMenuItem("500 毫秒淡出") { Tag = "500" },
+            new ToolStripMenuItem("1 秒淡出") { Tag = "1000" },
+            new ToolStripMenuItem("继续播完") { Tag = "continue" },
+        })
+        {
+            choice.Click += delegate {
+                try { VoiceVolume.WriteSetting(Path.Combine(voiceDirectory, "read-stop.txt"), (string)choice.Tag); }
+                catch (IOException) { ShowReadStopError(); }
+                catch (UnauthorizedAccessException) { ShowReadStopError(); }
+            };
+            readStop.DropDownItems.Add(choice);
+        }
+        menu.Items.Add(readStop);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("退出 SessionBell").Click += delegate { Close(); };
+        menu.Opening += delegate {
+            CloseVolumeStrip();
+            hideItem.Visible = Visible;
+            showItem.Visible = !Visible;
+            string current = ReadStopSelection();
+            foreach (ToolStripMenuItem item in readStop.DropDownItems)
+                item.Checked = (string)item.Tag == current;
+        };
+        return menu;
+    }
+
+    private string ReadStopSelection()
+    {
+        string setting = ReadSetting("read-stop.txt");
+        if (setting == "0" || setting == "500" || setting == "1000" || setting == "continue") return setting;
+        return ReadSetting("stop-on-read.txt") == "0" ? "continue" : "500";
+    }
+
+    private string ReadSetting(string file)
+    {
+        try { return File.ReadAllText(Path.Combine(voiceDirectory, file)).Trim(); }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    private void ShowReadStopError()
+    {
+        MessageBox.Show(this, "无法保存已读后的播报设置。", AppDisplayName, MessageBoxButtons.OK, MessageBoxIcon.Error);
     }
 
     private Point PopupLocation(Size size)
     {
         Rectangle area = Screen.FromControl(this).WorkingArea;
         int gap = Px(4);
-        int above = Top - gap - size.Height;
-        int below = Bottom + gap;
-        bool opensDown = Bounds.Top + Height / 2 < area.Top + area.Height / 2;
-        int preferred = opensDown ? below : above;
-        int alternate = opensDown ? above : below;
+        int preferred = area.Bottom - Bottom >= Top - area.Top ? Bottom + gap : Top - gap - size.Height;
         int lastTop = Math.Max(area.Top, area.Bottom - size.Height);
-        if ((preferred < area.Top || preferred > lastTop) && alternate >= area.Top && alternate <= lastTop)
-            preferred = alternate;
 
         return new Point(
             Math.Max(area.Left, Math.Min(area.Right, Right) - size.Width),
@@ -433,7 +510,7 @@ internal sealed class PetWindow : Form
     private void UpdateLevel()
     {
         mute.Text = slider.Value + "%";
-        mute.ForeColor = slider.Value == 0 ? PetTheme.Text : PetTheme.Accent;
+        mute.ForeColor = slider.Value == 0 ? PetTheme.Secondary : PetTheme.Text;
         mute.AccessibleName = slider.Value == 0 ? "恢复播报" : "播报音量 " + mute.Text + "，点击静音";
         hints.SetToolTip(mute, slider.Value == 0 ? "点击恢复播报" : "点击静音");
         level.Muted = slider.Value == 0;
@@ -444,11 +521,10 @@ internal sealed class PetWindow : Form
         RefreshReplay();
     }
 
-    private string LevelStatus()
+    private void ToggleMute()
     {
-        if (DisplayedTitle != null) return DisplayedTitle;
-        if (slider.Value == 0) return "已静音";
-        return replayProcess != null ? "重放中…" : AppDisplayName;
+        slider.Value = slider.Value == 0 ? previousVolume : 0;
+        SaveLevel();
     }
 
     private bool SaveLevel()
@@ -458,7 +534,6 @@ internal sealed class PetWindow : Form
         {
             store.Write(slider.Value);
             hints.SetToolTip(level, LevelHint);
-            status.Text = LevelStatus();
             return true;
         }
         catch (IOException) { hints.SetToolTip(level, "保存播报音量失败"); }
@@ -487,7 +562,6 @@ internal sealed class PetWindow : Form
             bool played = replayProcess.ExitCode == 0;
             replayProcess.Dispose();
             replayProcess = null;
-            status.Text = LevelStatus();
             if (!played) ShowReplayError();
         }
         RefreshPlaybackAvailability();
@@ -544,10 +618,7 @@ internal sealed class PetWindow : Form
         bool canPause = TryOpenPause(out signal);
         using (signal)
             UpdatePlaybackButton(!canPause ? PetAction.Replay : signal.WaitOne(0) ? PetAction.Resume : PetAction.Pause);
-        if (!changed) return;
-        status.Text = LevelStatus();
-        hints.SetToolTip(status, DisplayedTitle);
-        Reflow();
+        if (changed) RefreshTitleLabel();
     }
 
     private string ReadUnreadTitle()
@@ -651,31 +722,33 @@ internal sealed class PetWindow : Form
                 hanTitleFont.Dispose();
                 hanTitleFont = (Font)titleFont.Clone();
             }
-            valueFont = new Font("Segoe UI", Px(12), FontStyle.Regular, GraphicsUnit.Pixel);
+            valueFont = new Font("Segoe UI Semibold", Px(13), FontStyle.Regular, GraphicsUnit.Pixel);
             mute.Font = valueFont;
             if (oldValue != null) oldValue.Dispose();
         }
-        status.Font = HasHan(DisplayedTitle) ? hanTitleFont : titleFont;
-        if (oldTitle != null) oldTitle.Dispose();
-        if (oldHanTitle != null) oldHanTitle.Dispose();
-
-        int extra = 0;
-        if (DisplayedTitle != null)
-        {
-            int available = Screen.FromControl(this).WorkingArea.Width - Px(IdleWidth);
-            int requested = TextRenderer.MeasureText(DisplayedTitle, status.Font).Width + Px(8);
-            extra = Math.Max(0, Math.Min(Math.Min(Px(200), available), requested));
-        }
         SuspendLayout();
         face.Bounds = new Rectangle(Px(9), Px(9), Px(22), Px(22));
-        status.Bounds = new Rectangle(Px(37), Px(5), extra, Px(30));
-        status.Visible = extra > 0;
-        int controlsOffset = extra;
-        level.Bounds = new Rectangle(Px(37) + controlsOffset, Px(5), Px(28), Px(30));
-        replay.Bounds = new Rectangle(Px(67) + controlsOffset, Px(5), Px(23), Px(30));
-        ClientSize = new Size(Px(IdleWidth) + controlsOffset, Px(BarHeight));
+        level.Bounds = new Rectangle(Px(115), Px(5), Px(28), Px(30));
+        int titleLeft = Px(37);
+        status.Bounds = new Rectangle(titleLeft, level.Top, level.Left - titleLeft, level.Height);
+        replay.Bounds = new Rectangle(Px(145), Px(5), Px(23), Px(30));
+        ClientSize = new Size(Px(BarWidth), Px(BarHeight));
+        volumeStrip.Bounds = new Rectangle(Px(9), Px(3), ClientSize.Width - Px(18), ClientSize.Height - Px(6));
+        mute.Bounds = new Rectangle(volumeStrip.Width - Px(46), 0, Px(46), volumeStrip.Height);
+        slider.Bounds = new Rectangle(0, 0, mute.Left, volumeStrip.Height);
         ResumeLayout();
-        Invalidate();
+        RefreshTitleLabel();
+        PositionPopups();
+        if (oldTitle != null) oldTitle.Dispose();
+        if (oldHanTitle != null) oldHanTitle.Dispose();
+    }
+
+    private void RefreshTitleLabel()
+    {
+        string title = DisplayedTitle;
+        status.Text = title ?? AppDisplayName;
+        status.Font = HasHan(title) ? hanTitleFont : titleFont;
+        hints.SetToolTip(status, title);
         QueueFrame();
     }
 
@@ -697,10 +770,18 @@ internal sealed class PetWindow : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var border = PetTheme.Round(new RectangleF(.5F, .5F, Width - 1, Height - 1), Height / 2F))
+        DrawOutline(e.Graphics);
+    }
+
+    private void DrawOutline(Graphics graphics)
+    {
+        Rectangle bounds = BackgroundBounds;
+        if (bounds.Width <= 1 || bounds.Height <= 1) return;
+        graphics.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var border = PetTheme.Round(new RectangleF(bounds.Left + .5F, bounds.Top + .5F,
+            bounds.Width - 1, bounds.Height - 1), bounds.Height / 2F))
         using (var outline = new Pen(PetTheme.Border))
-            e.Graphics.DrawPath(outline, border);
+            graphics.DrawPath(outline, border);
     }
 
     protected override void OnSizeChanged(EventArgs e)
@@ -723,7 +804,7 @@ internal sealed class PetWindow : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        if (!Visible && volumePopup != null) volumePopup.Hide();
+        if (!Visible) CloseVolumeStrip();
         QueueFrame();
     }
 
@@ -745,8 +826,9 @@ internal sealed class PetWindow : Form
         {
             using (var frame = new Bitmap(Width, Height, PixelFormat.Format32bppArgb))
             {
-                DrawToBitmap(frame, ClientRectangle);
-                if (RoundedSurface.Present(Handle, frame, (byte)Math.Round(byte.MaxValue * (windowOpacity / 100.0)))) return;
+                DrawWidgetFrame(frame);
+                if (RoundedSurface.Present(Handle, frame, BackgroundBounds,
+                    (byte)Math.Round(byte.MaxValue * (windowOpacity / 100.0)))) return;
             }
             legacyEdges = true;
             Opacity = windowOpacity / 100.0;
@@ -755,6 +837,38 @@ internal sealed class PetWindow : Form
         }
         finally { renderingFrame = false; }
     }
+
+    private void DrawWidgetFrame(Bitmap frame)
+    {
+        if (!volumeStrip.Visible)
+        {
+            DrawToBitmap(frame, ClientRectangle);
+            // Extend the drawing into the space before the shifted volume icon without changing hit targets.
+            var textBounds = Rectangle.FromLTRB(status.Left, status.Top,
+                status.Right + Px(PetButton.IconOffset), status.Bottom);
+            using (var graphics = Graphics.FromImage(frame))
+            using (var background = new SolidBrush(PetTheme.Surface))
+            {
+                graphics.FillRectangle(background, level.Bounds);
+                graphics.FillRectangle(background, replay.Bounds);
+                graphics.FillRectangle(background, textBounds);
+                status.DrawTitle(graphics, textBounds);
+                // Draw the buttons on the frame so their graphics aren't clipped to their hit rectangles.
+                level.DrawGlyph(graphics, level.Bounds, 4);
+                replay.DrawGlyph(graphics, replay.Bounds, 0);
+            }
+            return;
+        }
+        using (var graphics = Graphics.FromImage(frame))
+        {
+            graphics.Clear(PetTheme.Surface);
+        }
+        // The volume button stays alive to retain mouse capture during the drag.
+        volumeStrip.DrawToBitmap(frame, volumeStrip.Bounds);
+        using (var graphics = Graphics.FromImage(frame)) DrawOutline(graphics);
+    }
+
+    private Rectangle BackgroundBounds { get { return Rectangle.Inflate(ClientRectangle, -Px(BackgroundInset), -Px(BackgroundInset)); } }
 
     private void SetLegacyRegion()
     {
@@ -767,10 +881,97 @@ internal sealed class PetWindow : Form
         }
     }
 
+    private void VerifyMenuPlacements()
+    {
+        var area = Screen.FromControl(this).WorkingArea;
+        var original = Location;
+        foreach (bool opensDown in new[] { true, false })
+        {
+            Location = new Point(area.Right - Width - Px(4), opensDown ? area.Top : area.Bottom - Height);
+            // Exercise both a screen-coordinate invocation and a child-control invocation.
+            if (opensDown) widgetMenu.Show(PointToScreen(Point.Empty));
+            else widgetMenu.Show(level, Point.Empty);
+            if (!widgetMenu.Visible) throw new InvalidOperationException("The widget menu did not open.");
+            VerifyPopupPlacement(widgetMenu.Bounds, area, opensDown, "context menu");
+            widgetMenu.Close();
+        }
+        Location = original;
+    }
+
+    private void VerifyPopupPlacement(Rectangle popup, Rectangle area, bool opensDown, string name)
+    {
+        int gap = Px(4);
+        if (!(opensDown ? popup.Top == Bottom + gap : popup.Bottom == Top - gap) || !area.Contains(popup))
+            throw new InvalidOperationException("Unexpected " + name + " popup position: " + popup);
+    }
+
+    private void VerifyTitleRendering(string screenshot)
+    {
+        using (var image = new Bitmap(Width, Height))
+        {
+            DrawWidgetFrame(image);
+            var background = BackgroundBounds;
+            using (var preview = new Bitmap(background.Width, background.Height))
+            using (var shape = PetTheme.Round(new RectangleF(0, 0, background.Width, background.Height), background.Height / 2F))
+            using (var graphics = Graphics.FromImage(preview))
+            {
+                graphics.SetClip(shape);
+                graphics.DrawImageUnscaled(image, -background.Left, -background.Top);
+                preview.Save(screenshot, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            int first = status.Bottom;
+            int last = status.Top - 1;
+            for (int y = status.Top; y < status.Bottom; y++)
+            {
+                for (int x = status.Left; x < status.Right; x++)
+                {
+                    Color pixel = image.GetPixel(x, y);
+                    if (pixel.R < 150 || pixel.G < 150 || pixel.B < 150) continue;
+                    first = Math.Min(first, y);
+                    last = y;
+                    break;
+                }
+            }
+            double inkCenter = (first + last) / 2.0;
+            if (first > last || last - first + 1 > Px(17) || Math.Abs(inkCenter - Height / 2.0) > Px(3))
+                throw new InvalidOperationException("The long title was not drawn as one centered line.");
+        }
+    }
+
+    private void VerifyMarginGeometry()
+    {
+        Rectangle background = BackgroundBounds;
+        if (ClientSize != new Size(Px(BarWidth), Px(BarHeight)) ||
+            background != Rectangle.Inflate(ClientRectangle, -Px(3), -Px(3)) ||
+            face.Bounds != new Rectangle(Px(9), Px(9), Px(22), Px(22)) ||
+            status.Bounds != new Rectangle(Px(37), Px(5), Px(115) - Px(37), Px(30)) ||
+            level.Bounds != new Rectangle(Px(115), Px(5), Px(28), Px(30)) ||
+            replay.Bounds != new Rectangle(Px(145), Px(5), Px(23), Px(30)))
+            throw new InvalidOperationException("Reducing the margin moved or resized an original control.");
+        for (int y = 0; y < Height; y++)
+            for (int x = 0; x < Width; x++)
+                if ((RoundedSurface.SurfaceAlpha(background, ClientRectangle, x, y, 2) != 0) !=
+                    (RoundedSurface.PillAlpha(ClientRectangle, x, y) != 0))
+                    throw new InvalidOperationException("The original widget hit area changed.");
+    }
+
     public void VerifyControls(string screenshot)
     {
+        if (tray != null) throw new InvalidOperationException("The self-test created a system tray icon.");
         if (slider.Value != 64) throw new InvalidOperationException("Could not read starting volume.");
         Show();
+        VerifyMarginGeometry();
+        if (hints.GetToolTip(level) != "按住后左右拖动")
+            throw new InvalidOperationException("The volume button should show the short drag hint.");
+        var choices = ((ToolStripMenuItem)widgetMenu.Items["readStop"]).DropDownItems;
+        if (choices.Count != 4 || ReadStopSelection() != "500")
+            throw new InvalidOperationException("The read-stop menu did not have the four modes with a 500 ms default.");
+        foreach (ToolStripMenuItem choice in choices)
+        {
+            choice.PerformClick();
+            if (ReadStopSelection() != (string)choice.Tag)
+                throw new InvalidOperationException("The selected read-stop mode was not saved.");
+        }
         if (replay.Enabled) throw new InvalidOperationException("Replay should require cached audio.");
         File.WriteAllBytes(lastAnnouncement, new byte[] { 1 });
         RefreshReplay();
@@ -778,46 +979,149 @@ internal sealed class PetWindow : Form
         slider.Value = 165;
         SaveLevel();
         if (store.Read() != 165 || mute.Text != "165%") throw new InvalidOperationException("Slider did not save.");
-        level.PerformClick();
-        mute.PerformClick();
+        var center = new Point(level.Width / 2, level.Height / 2);
+        level.BeginGesture(center);
+        level.EndGesture(true);
         if (store.Read() != 0 || mute.Text != "0%" || !level.Muted || replay.Enabled) throw new InvalidOperationException("Mute did not save.");
-        mute.PerformClick();
+        level.PerformClick();
         if (store.Read() != 165 || level.Muted) throw new InvalidOperationException("Unmute did not restore volume.");
-        level.PerformClick();
+        Rectangle fixedBounds = Bounds;
+        level.BeginGesture(center);
+        var waiting = Stopwatch.StartNew();
+        while (!level.IsAdjusting && waiting.ElapsedMilliseconds < 1000)
+        {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+        if (!volumeStrip.Visible || !precisionOpen || Bounds != fixedBounds || slider.Value != 165
+            || GetChildAtPoint(status.Location) != volumeStrip)
+            throw new InvalidOperationException("Holding the volume button did not turn the main bar into a slider.");
+        var inside = new Point(fixedBounds.Left + fixedBounds.Width / 2, fixedBounds.Top + fixedBounds.Height / 2);
+        var outside = new Point(fixedBounds.Left - 1, inside.Y);
+        CheckVolumePointer(inside);
+        CheckVolumePointer(outside);
+        if (!precisionOpen) throw new InvalidOperationException("Leaving the bar interrupted a held volume gesture.");
+        level.UpdateGesture(new Point(center.X + Px(12), center.Y));
+        if (slider.Value <= 165 || mute.Text != slider.Value + "%")
+            throw new InvalidOperationException("Rightward drag did not raise volume on the main bar.");
+        level.UpdateGesture(new Point(center.X - Px(12), center.Y));
+        int draggedValue = slider.Value;
+        if (draggedValue >= 165) throw new InvalidOperationException("Leftward drag did not reduce volume.");
+        level.EndGesture(true);
+        if (level.IsAdjusting || !volumeStrip.Visible || !precisionOpen || slider.Value != draggedValue || Bounds != fixedBounds)
+            throw new InvalidOperationException("Releasing a hold gesture closed the volume adjustment mode.");
+        var escape = Message.Create(Handle, 0x0100, new IntPtr((int)Keys.Escape), IntPtr.Zero);
+        if (!ProcessCmdKey(ref escape, Keys.Escape) || slider.Visible || Bounds != fixedBounds)
+            throw new InvalidOperationException("Escape did not restore the main bar after a hold gesture.");
+        slider.Value = 165;
+        SaveLevel();
         int idleWidth = ClientSize.Width;
-        if (status.Visible || slider.Visible || idleWidth != Px(IdleWidth))
-            throw new InvalidOperationException("The idle widget did not stay compact.");
-        level.PerformClick();
-        if (!slider.Visible || volumePopup.Bounds.IntersectsWith(Bounds) || ClientSize.Width != idleWidth)
-            throw new InvalidOperationException("The volume slider did not open vertically.");
-        level.PerformClick();
-        if (slider.Visible || ClientSize.Width != idleWidth) throw new InvalidOperationException("The volume popup did not close.");
+        if (status.Text != AppDisplayName || slider.Visible || idleWidth != Px(BarWidth))
+            throw new InvalidOperationException("The idle widget did not show its name in the fixed-width row.");
+        SendMessage(level.Handle, 0x007B, level.Handle, new IntPtr(-1));
+        if (!precisionOpen || !slider.Visible || Bounds != fixedBounds ||
+            !Bounds.Contains(slider.RectangleToScreen(slider.ClientRectangle)) || slider.Right > mute.Left)
+            throw new InvalidOperationException("The precision slider did not open inside the main bar.");
+        if (TextRenderer.MeasureText("200%", mute.Font, Size.Empty, TextFormatFlags.NoPadding).Width > mute.ClientSize.Width)
+            throw new InvalidOperationException("The maximum volume label does not fit in the main bar.");
+        int previousValue = slider.Value;
+        slider.Value = slider.ValueAt(Point.Empty);
+        if (slider.Value != 0) throw new InvalidOperationException("The left end of the track was not zero volume.");
+        slider.Value = slider.ValueAt(new Point(slider.Width, 0));
+        if (slider.Value != VoiceVolume.Maximum) throw new InvalidOperationException("The right end of the track was not maximum volume.");
+        slider.Value = slider.ValueAt(new Point(slider.Width / 2, 0));
+        if (Math.Abs(slider.Value - VoiceVolume.Maximum / 2) > 2)
+            throw new InvalidOperationException("The midpoint of the track was not half volume.");
+        slider.Value = previousValue;
+        SaveLevel();
+        if (!ProcessCmdKey(ref escape, Keys.Escape) || slider.Visible || Bounds != fixedBounds)
+            throw new InvalidOperationException("Escape did not restore the main bar.");
+        SendMessage(level.Handle, 0x007B, level.Handle, new IntPtr(-1));
+        foreach (int target in new[] { slider.Width / 3, slider.Width * 2 / 3 })
+        {
+            slider.Value = slider.ValueAt(new Point(target, 0));
+            SendMessage(slider.Handle, 0x0202, IntPtr.Zero, IntPtr.Zero);
+            if (!slider.Visible || !precisionOpen || Bounds != fixedBounds || mute.Text != slider.Value + "%")
+                throw new InvalidOperationException("Releasing the slider interrupted repeated precision adjustments.");
+        }
+        int precisionVolume = slider.Value;
+        mute.PerformClick();
+        if (!precisionOpen || slider.Value != 0)
+            throw new InvalidOperationException("Toggling mute closed precision adjustment.");
+        mute.PerformClick();
+        if (!precisionOpen || slider.Value != precisionVolume)
+            throw new InvalidOperationException("Unmute did not restore the precision level.");
+        if (!ProcessCmdKey(ref escape, Keys.Escape) || slider.Visible || Bounds != fixedBounds)
+            throw new InvalidOperationException("Escape did not end repeated precision adjustment.");
+        SendMessage(level.Handle, 0x007B, level.Handle, new IntPtr(-1));
+        CheckVolumePointer(inside);
+        if (!precisionOpen) throw new InvalidOperationException("Moving inside the bar closed the volume mode.");
+        CheckVolumePointer(outside);
+        if (precisionOpen || slider.Visible || Bounds != fixedBounds)
+            throw new InvalidOperationException("Moving outside the bar did not close the volume mode.");
+        VerifyMenuPlacements();
+        Rectangle idleBounds = Bounds;
+        Rectangle volumeButton = level.RectangleToScreen(level.ClientRectangle);
+        Rectangle replayButton = replay.RectangleToScreen(replay.ClientRectangle);
         using (var current = Process.GetCurrentProcess())
-            File.WriteAllText(playingTitlePath, current.Id + "\nDesktop notification playback tests");
+            File.WriteAllText(playingTitlePath, current.Id + "\n6轴台");
         RefreshPlayingTitle();
-        if (!status.Visible || status.Text != "Desktop notification playback tests" || ClientSize.Width <= idleWidth)
-            throw new InvalidOperationException("The active title did not expand the widget.");
-        File.WriteAllText(unreadTitlePath, "Desktop notification playback tests");
-        File.Delete(playingTitlePath);
-        RefreshPlayingTitle();
-        if (!status.Visible || status.Text != "Desktop notification playback tests" || ClientSize.Width <= idleWidth || replay.Action != PetAction.Replay)
-            throw new InvalidOperationException("The unread title did not remain visible after playback.");
-        File.WriteAllText(unreadTitlePath, "");
-        RefreshPlayingTitle();
-        if (status.Visible || ClientSize.Width != idleWidth)
-            throw new InvalidOperationException("The widget did not return to its idle width.");
-        ContextMenuStrip.Items["hideToTray"].PerformClick();
-        if (Visible || !tray.Visible || ShowInTaskbar) throw new InvalidOperationException("The widget did not hide to the tray.");
-        ShowWidget();
-        if (!Visible || !tray.Visible) throw new InvalidOperationException("The tray could not restore the widget.");
+        if (!status.Visible || status.Parent != this || status.Text != "6轴台" || Bounds != idleBounds
+            || status.Left < face.Right || status.Right > level.Left
+            || status.Top != level.Top || status.Bottom != level.Bottom
+            || level.RectangleToScreen(level.ClientRectangle) != volumeButton
+            || replay.RectangleToScreen(replay.ClientRectangle) != replayButton)
+            throw new InvalidOperationException("The active title did not stay on the same row as the fixed controls.");
+        level.BeginGesture(center);
+        level.UpdateGesture(new Point(center.X - Px(12), center.Y));
+        slider.Value = 76;
         RenderFrame();
         if (legacyEdges) throw new InvalidOperationException("Per-pixel rounded edges were unavailable.");
-        using (var image = new Bitmap(Width, Height))
-        {
-            DrawToBitmap(image, new Rectangle(0, 0, Width, Height));
-            image.Save(screenshot, System.Drawing.Imaging.ImageFormat.Png);
-        }
+        level.EndGesture(true);
+        CloseVolumeStrip();
+        const string longTitle = "莫泊致微设备测试会话";
+        File.WriteAllText(unreadTitlePath, longTitle);
+        File.Delete(playingTitlePath);
+        RefreshPlayingTitle();
+        if (!status.Visible || status.Text != longTitle || Bounds != idleBounds
+            || replay.Action != PetAction.Replay)
+            throw new InvalidOperationException("The unread title did not remain visible after playback.");
+        var outsideButtons = PointToScreen(Point.Empty);
+        level.RefreshHover(outsideButtons);
+        replay.RefreshHover(outsideButtons);
+        VerifyTitleRendering(screenshot);
+        level.RefreshHover(level.PointToScreen(new Point(level.Width / 2, level.Height / 2)));
+        VerifyTitleRendering(Path.ChangeExtension(screenshot, "volume-hover.png"));
+        level.RefreshHover(outsideButtons);
+        replay.RefreshHover(replay.PointToScreen(new Point(replay.Width / 2, replay.Height / 2)));
+        VerifyTitleRendering(Path.ChangeExtension(screenshot, "replay-hover.png"));
+        replay.RefreshHover(outsideButtons);
+        VerifyTitleRendering(Path.ChangeExtension(screenshot, "hover-cleared.png"));
+        VerifyMenuPlacements();
+        File.WriteAllText(unreadTitlePath, "");
+        RefreshPlayingTitle();
+        if (status.Text != AppDisplayName || Bounds != idleBounds)
+            throw new InvalidOperationException("The idle label did not return after reading.");
+        ContextMenuStrip.Items["hideToTray"].PerformClick();
+        if (Visible || ShowInTaskbar) throw new InvalidOperationException("The widget did not hide to the tray.");
+        ShowWidget();
+        if (!Visible) throw new InvalidOperationException("The tray could not restore the widget.");
         Close();
+    }
+}
+
+internal sealed class SessionTitleLabel : Label
+{
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        DrawTitle(e.Graphics, ClientRectangle);
+    }
+
+    internal void DrawTitle(Graphics graphics, Rectangle bounds)
+    {
+        TextRenderer.DrawText(graphics, Text, Font, bounds, ForeColor,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
     }
 }
 
@@ -842,99 +1146,32 @@ internal sealed class VolumeButton : Button
     }
 }
 
-internal sealed class VolumePopup : Form
-{
-    private int opacity;
-    private bool framePending;
-    private bool legacyEdges;
-
-    private readonly VolumeButton mute;
-
-    public VolumePopup(VolumeSlider slider, VolumeButton mute)
-    {
-        FormBorderStyle = FormBorderStyle.None;
-        StartPosition = FormStartPosition.Manual;
-        AutoScaleMode = AutoScaleMode.None;
-        ShowInTaskbar = false;
-        TopMost = true;
-        BackColor = PetTheme.Surface;
-        this.mute = mute;
-        slider.Dock = DockStyle.Fill;
-        mute.Dock = DockStyle.Right;
-        Controls.Add(slider);
-        Controls.Add(mute);
-        slider.Invalidated += delegate { QueueFrame(); };
-        mute.Invalidated += delegate { QueueFrame(); };
-    }
-
-    protected override bool ShowWithoutActivation { get { return true; } }
-
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            var options = base.CreateParams;
-            options.ExStyle |= 0x80000 | 0x08000000; // WS_EX_LAYERED | WS_EX_NOACTIVATE
-            return options;
-        }
-    }
-
-    protected override void OnSizeChanged(EventArgs e)
-    {
-        base.OnSizeChanged(e);
-        if (mute != null)
-        {
-            Padding = new Padding(Height / 6, 0, Height / 6, 0);
-            mute.Width = Height * 3 / 2;
-        }
-        if (legacyEdges) SetLegacyRegion();
-        QueueFrame();
-    }
-
-    private void QueueFrame()
-    {
-        if (framePending || legacyEdges || !Visible || !IsHandleCreated || IsDisposed) return;
-        framePending = true;
-        BeginInvoke((MethodInvoker)delegate {
-            framePending = false;
-            UpdateFrame(opacity);
-        });
-    }
-
-    public void UpdateFrame(int value)
-    {
-        opacity = value;
-        if (!Visible || IsDisposed || Width < 1 || Height < 1) return;
-        if (!legacyEdges)
-        {
-            using (var frame = new Bitmap(Width, Height, PixelFormat.Format32bppArgb))
-            {
-                DrawToBitmap(frame, ClientRectangle);
-                if (RoundedSurface.Present(Handle, frame, (byte)Math.Round(byte.MaxValue * (opacity / 100.0)))) return;
-            }
-            legacyEdges = true;
-            SetLegacyRegion();
-        }
-        Opacity = opacity / 100.0;
-    }
-
-    private void SetLegacyRegion()
-    {
-        using (var shape = PetTheme.Round(ClientRectangle, Height / 2F))
-        {
-            var previous = Region;
-            Region = new Region(shape);
-            if (previous != null) previous.Dispose();
-        }
-    }
-}
-
 internal static class RoundedSurface
 {
-    public static bool Present(IntPtr window, Bitmap frame, byte opacity)
+    internal static int PillAlpha(Rectangle bounds, int x, int y)
+    {
+        if (!bounds.Contains(x, y)) return 0;
+        double radius = Math.Min(bounds.Width, bounds.Height) / 2.0;
+        double dx = Math.Max(0, radius - Math.Min(x - bounds.Left + .5, bounds.Right - x - .5));
+        double dy = Math.Max(0, radius - Math.Min(y - bounds.Top + .5, bounds.Bottom - y - .5));
+        if (dx == 0 || dy == 0) return 255;
+        double coverage = Math.Max(0, Math.Min(1, radius + .5 - Math.Sqrt(dx * dx + dy * dy)));
+        return (int)Math.Round(255 * coverage);
+    }
+
+    internal static int SurfaceAlpha(Rectangle background, Rectangle hitArea, int x, int y, int hitAlpha)
+    {
+        int alpha = PillAlpha(background, x, y);
+        // A nearly transparent pixel keeps the original layered-window hit area.
+        if (alpha >= hitAlpha) return alpha;
+        return PillAlpha(hitArea, x, y) != 0 ? hitAlpha : 0;
+    }
+
+    public static bool Present(IntPtr window, Bitmap frame, Rectangle background, byte opacity)
     {
         int width = frame.Width, height = frame.Height;
-        double radius = height / 2.0;
+        var hitArea = new Rectangle(0, 0, width, height);
+        int hitAlpha = (255 + Math.Max(1, (int)opacity) - 1) / Math.Max(1, (int)opacity);
         var pixels = new int[width * height];
         var bitmap = frame.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
@@ -946,18 +1183,15 @@ internal static class RoundedSurface
 
         for (int y = 0; y < height; y++)
         {
-            double dy = Math.Max(0, radius - Math.Min(y + .5, height - y - .5));
             for (int x = 0; x < width; x++)
             {
                 int index = y * width + x;
-                double dx = Math.Max(0, radius - Math.Min(x + .5, width - x - .5));
-                if (dx == 0 || dy == 0)
+                int alpha = SurfaceAlpha(background, hitArea, x, y, hitAlpha);
+                if (alpha == 255)
                 {
                     pixels[index] |= unchecked((int)0xFF000000);
                     continue;
                 }
-                double coverage = Math.Max(0, Math.Min(1, radius + .5 - Math.Sqrt(dx * dx + dy * dy)));
-                int alpha = (int)Math.Round(255 * coverage);
                 int rgb = pixels[index];
                 int red = ((rgb >> 16) & 255) * alpha / 255;
                 int green = ((rgb >> 8) & 255) * alpha / 255;
@@ -1089,31 +1323,44 @@ internal sealed class VolumeSlider : Control
         }
     }
 
-    private float PaddingX { get { return Height / 4F; } }
+    private float TrackInset { get { return Height / 4F; } }
+    private float TrackLength { get { return Math.Max(1, Width - TrackInset * 2); } }
+
+    private PointF TrackPoint(float position)
+    {
+        return new PointF(TrackInset + position, Height / 2F);
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        float y = Height / 2F, thickness = Math.Max(2F, Height / 11F);
-        float knob = PaddingX + (Width - PaddingX * 2) * volume / VoiceVolume.Maximum;
+        float thickness = Math.Max(2F, Height / 11F);
+        var start = TrackPoint(0);
+        var knob = TrackPoint(TrackLength * volume / VoiceVolume.Maximum);
         using (var track = new Pen(PetTheme.Border, thickness))
         using (var fill = new Pen(PetTheme.Accent, thickness))
         using (var thumb = new SolidBrush(PetTheme.Text))
         {
             track.StartCap = track.EndCap = fill.StartCap = fill.EndCap = LineCap.Round;
-            g.DrawLine(track, PaddingX, y, Width - PaddingX, y);
-            if (volume > 0) g.DrawLine(fill, PaddingX, y, knob, y);
-            float radius = thickness * 1.32F;
-            g.FillEllipse(thumb, knob - radius, y - radius, radius * 2, radius * 2);
+            g.DrawLine(track, start, TrackPoint(TrackLength));
+            if (volume > 0) g.DrawLine(fill, start, knob);
+            float radius = Math.Max(3F, thickness * 1.2F);
+            g.FillEllipse(thumb, knob.X - radius, knob.Y - radius, radius * 2, radius * 2);
         }
         if (Focused && ShowFocusCues) ControlPaint.DrawFocusRectangle(g, ClientRectangle, PetTheme.Accent, PetTheme.Surface);
     }
 
-    private void SetPointer(int x)
+    internal int ValueAt(Point point)
     {
-        Value = (int)Math.Round(VoiceVolume.Maximum * (x - PaddingX) / Math.Max(1, Width - PaddingX * 2));
+        int value = ValueDelta(point.X - TrackInset);
+        return Math.Max(0, Math.Min(VoiceVolume.Maximum, value));
+    }
+
+    internal int ValueDelta(float distance)
+    {
+        return (int)Math.Round(VoiceVolume.Maximum * distance / TrackLength);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -1121,10 +1368,14 @@ internal sealed class VolumeSlider : Control
         if (e.Button != MouseButtons.Left) return;
         Focus();
         Capture = true;
-        SetPointer(e.X);
+        Value = ValueAt(e.Location);
     }
-    protected override void OnMouseMove(MouseEventArgs e) { if (Capture) SetPointer(e.X); }
-    protected override void OnMouseUp(MouseEventArgs e) { if (e.Button == MouseButtons.Left) Capture = false; }
+    protected override void OnMouseMove(MouseEventArgs e) { if (Capture) Value = ValueAt(e.Location); }
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Left) Capture = false;
+        base.OnMouseUp(e);
+    }
     protected override void OnMouseWheel(MouseEventArgs e) { Value += e.Delta / 120 * 5; }
     protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
     protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
@@ -1157,8 +1408,9 @@ internal sealed class VolumeSlider : Control
 
 internal enum PetAction { Volume, Replay, Pause, Resume }
 
-internal sealed class PetButton : Button
+internal class PetButton : Button
 {
+    internal const int IconOffset = 4;
     private bool hover;
     public PetAction Action { get; set; }
     public bool Muted { get; set; }
@@ -1198,11 +1450,19 @@ internal sealed class PetButton : Button
     {
         var g = e.Graphics;
         g.Clear(PetTheme.Surface);
+        DrawGlyph(g, ClientRectangle, Action == PetAction.Volume ? 2 : 0);
+    }
+
+    internal void DrawGlyph(Graphics g, Rectangle bounds, int extraOffset)
+    {
+        GraphicsState state = g.Save();
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TranslateTransform(Width * .5F, Height * .5F);
-        float scale = Height / 30F;
+        g.TranslateTransform(bounds.Left + bounds.Width * .5F, bounds.Top + bounds.Height * .5F);
+        float scale = bounds.Height / 30F;
         g.ScaleTransform(scale, scale);
-        Color iconColor = Enabled ? (hover ? PetTheme.Accent : PetTheme.Secondary) : PetTheme.Border;
+        g.TranslateTransform(IconOffset + extraOffset, 0);
+        bool highlighted = Enabled && hover;
+        Color iconColor = Enabled ? (highlighted ? PetTheme.Accent : PetTheme.Secondary) : PetTheme.Border;
         using (var pen = new Pen(iconColor, 1.35F))
         {
             pen.StartCap = pen.EndCap = LineCap.Round;
@@ -1245,6 +1505,117 @@ internal sealed class PetButton : Button
                 g.DrawLine(pen, -2.5F, 9F, 2.5F, 9F);
             }
         }
+        g.Restore(state);
+    }
+}
+
+internal sealed class VolumeKey : PetButton
+{
+    private readonly System.Windows.Forms.Timer hold = new System.Windows.Forms.Timer { Interval = 170 };
+    private bool pressed;
+    private bool moved;
+    private int startX;
+    public bool IsAdjusting { get; private set; }
+    public event EventHandler AdjustmentChanged;
+    public event Action<int> TrackMoved;
+    public event EventHandler PrecisionRequested;
+
+    public VolumeKey() : base(PetAction.Volume, "调节播报音量")
+    {
+        SetStyle(ControlStyles.StandardClick | ControlStyles.StandardDoubleClick, false);
+        hold.Tick += delegate { ShowTrack(); };
+    }
+
+    internal void BeginGesture(Point location)
+    {
+        pressed = true;
+        moved = false;
+        startX = location.X;
+        hold.Start();
+    }
+
+    private void ShowTrack()
+    {
+        hold.Stop();
+        if (!pressed || IsAdjusting) return;
+        IsAdjusting = true;
+        if (AdjustmentChanged != null) AdjustmentChanged(this, EventArgs.Empty);
+    }
+
+    internal void UpdateGesture(Point location)
+    {
+        int distance = location.X - startX;
+        if (!pressed || (!moved && Math.Abs(distance) < Math.Max(3, Height * 4 / 30))) return;
+        moved = true;
+        ShowTrack();
+        if (TrackMoved != null) TrackMoved(distance);
+    }
+
+    internal void EndGesture(bool releasedOnButton)
+    {
+        bool click = pressed && !IsAdjusting && releasedOnButton;
+        pressed = false;
+        hold.Stop();
+        if (IsAdjusting)
+        {
+            IsAdjusting = false;
+            if (AdjustmentChanged != null) AdjustmentChanged(this, EventArgs.Empty);
+        }
+        if (click) OnClick(EventArgs.Empty);
+    }
+
+    internal void RequestPrecision()
+    {
+        if (PrecisionRequested != null) PrecisionRequested(this, EventArgs.Empty);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) { base.OnMouseDown(e); return; }
+        Focus();
+        BeginGesture(e.Location);
+        Capture = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (Capture) UpdateGesture(e.Location);
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left) { base.OnMouseUp(e); return; }
+        UpdateGesture(e.Location);
+        EndGesture(ClientRectangle.Contains(e.Location));
+        Capture = false;
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && pressed) EndGesture(false);
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x007B) // WM_CONTEXTMENU
+        {
+            if (!pressed) RequestPrecision();
+            message.Result = IntPtr.Zero;
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            pressed = false;
+            hold.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }
 

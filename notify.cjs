@@ -3,12 +3,14 @@ const { createHash, randomUUID } = require('node:crypto');
 const { mkdir, readFile, readdir, rename, unlink, writeFile } = require('node:fs/promises');
 const { createConnection, createServer } = require('node:net');
 const { homedir } = require('node:os');
-const { dirname, join } = require('node:path');
+const { dirname, join, normalize } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const queueDirectory = join(__dirname, 'queue');
 const unreadDirectory = join(__dirname, 'unread');
 const unreadTitlePath = join(__dirname, 'unread-title.txt');
+const handledPath = join(__dirname, 'handled-turns.json');
+const diagnosticsPath = join(__dirname, 'announcement-diagnostics.json');
 const scratchDirectory = join(__dirname, 'scratch');
 const defaultIndex = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'session_index.jsonl');
 const workerId = createHash('sha256').update(__dirname.toLowerCase()).digest('hex').slice(0, 24);
@@ -16,17 +18,24 @@ const workerPipe = `\\\\.\\pipe\\codex-session-voice-${workerId}`;
 const threadIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const turnIdPattern = /^[\w-]{1,160}$/;
 const recentTurnSeconds = 120;
+const handoffDelayMs = 1800;
+const handledRetentionMs = 5 * 60_000;
+const diagnosticsLimit = 64;
 
 const speechCommand = String.raw`
 $ErrorActionPreference = 'Stop'
+$script:announcementOutcome = 'skipped-before-play'
 
-function Test-VoiceShouldSkip([switch]$DuringPlayback) {
-    if (!$env:CODEX_VOICE_TURN) { return $false }
+function Get-VoiceStopFade([switch]$DuringPlayback) {
+    if (!$env:CODEX_VOICE_TURN) { return $null }
     $mode = if ($DuringPlayback) { '--should-stop' } else { '--should-skip' }
     $goalId = if ($env:CODEX_VOICE_GOAL) { $env:CODEX_VOICE_GOAL } else { '-' }
-    & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN $goalId
-    return $LASTEXITCODE -eq 0
+    $fade = & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN $goalId --fade
+    if ($LASTEXITCODE -eq 0) { return [int]$fade }
+    return $null
 }
+
+function Test-VoiceShouldSkip { return $null -ne (Get-VoiceStopFade) }
 
 function Play-VoiceAudio($audio, $pauseName) {
     $runtime = Join-Path $env:CODEX_VOICE_DIRECTORY 'desktop-pet\VoicePlayer.exe'
@@ -34,19 +43,23 @@ function Play-VoiceAudio($audio, $pauseName) {
         $volumePath = Join-Path $env:CODEX_VOICE_DIRECTORY 'volume.txt'
         if ($pauseName) {
             if (Test-VoiceShouldSkip) { return $false }
-            $stopName = 'Local\CodexVoiceSeen-' + [guid]::NewGuid().ToString('N')
+            $stopId = [guid]::NewGuid().ToString('N')
+            $stopName = 'Local\CodexVoiceSeen-' + $stopId
+            $fadePath = Join-Path ([IO.Path]::GetTempPath()) ($stopId + '.fade')
             $stop = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $stopName)
             $player = $null
             try {
-                $arguments = @(('"' + $audio + '"'), ('"' + $volumePath + '"'), $stopName, $pauseName)
+                $arguments = @(('"' + $audio + '"'), ('"' + $volumePath + '"'), $stopName, $pauseName, ('"' + $fadePath + '"'))
                 $player = Start-Process -FilePath $runtime -ArgumentList $arguments -WindowStyle Hidden -PassThru
                 [void]$player.Handle
                 $skip = $false
                 while (!$player.WaitForExit(250)) {
-                    if (!$skip -and (Test-VoiceShouldSkip -DuringPlayback)) {
-                        $skip = $true
-                        [void]$stop.Set()
-                    }
+                    if ($skip) { continue }
+                    $fade = Get-VoiceStopFade -DuringPlayback
+                    if ($null -eq $fade) { continue }
+                    $skip = $true
+                    try { [IO.File]::WriteAllText($fadePath, [string]$fade) } catch {}
+                    [void]$stop.Set()
                 }
                 if ($skip) { return $false }
                 if ($player.ExitCode -eq 0) { return $true }
@@ -54,6 +67,7 @@ function Play-VoiceAudio($audio, $pauseName) {
             } finally {
                 $stop.Dispose()
                 if ($player) { $player.Dispose() }
+                try { [IO.File]::Delete($fadePath) } catch {}
             }
         } else {
             & $runtime $audio $volumePath
@@ -163,7 +177,11 @@ function Save-ReplayAudio($audio, $latest, $title) {
 
 function Play-Announcement($audio) {
     if (Test-VoiceShouldSkip) { return }
-    if (!(Play-TitledAudio $audio)) { return }
+    if (!(Play-TitledAudio $audio)) {
+        $script:announcementOutcome = 'stopped-during-playback'
+        return
+    }
+    $script:announcementOutcome = 'played'
     if ($env:CODEX_VOICE_TEST) { return }
     $latest = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement.wav'
     try {
@@ -267,6 +285,7 @@ try {
             $speaker.SetOutputToDefaultAudioDevice()
             $speaker.Volume = [Math]::Min(100, [int]$env:CODEX_VOICE_GAIN)
             $speaker.Speak($env:CODEX_VOICE_SENTENCE)
+            $script:announcementOutcome = 'played'
         } finally {
             $speaker.SetOutputToNull()
             [IO.File]::Delete($audio)
@@ -275,6 +294,9 @@ try {
 } finally {
     if ($ownsMutex) { $mutex.ReleaseMutex() }
     $mutex.Dispose()
+    if ($env:CODEX_VOICE_TURN -and !$env:CODEX_VOICE_TEST) {
+        [Console]::WriteLine('SessionBellOutcome=' + $script:announcementOutcome)
+    }
 }
 `;
 
@@ -328,7 +350,7 @@ function latestDatabase(entries, prefix) {
     return versions[0]?.[0];
 }
 
-async function findTitle(indexPath, threadId) {
+async function findTitle(indexPath, threadId, retries = 24) {
     const indexed = await readIndexedTitle(indexPath, threadId);
     if (indexed) return indexed;
 
@@ -336,7 +358,7 @@ async function findTitle(indexPath, threadId) {
     const entries = await readdir(stateDirectory).catch(() => []);
     const stateFile = latestDatabase(entries, 'state');
     const statePath = stateFile ? join(stateDirectory, stateFile) : null;
-    for (let attempt = 0; attempt <= 24; attempt++) {
+    for (let attempt = 0; attempt <= retries; attempt++) {
         if (statePath) {
             // `name` is the session name. `title` can contain the first prompt.
             try {
@@ -348,7 +370,7 @@ async function findTitle(indexPath, threadId) {
                 } finally { state.close(); }
             } catch { /* The index is still available while the database is busy or being upgraded. */ }
         }
-        if (attempt === 24) break;
+        if (attempt === retries) break;
         await delay(500);
         const name = await readIndexedTitle(indexPath, threadId);
         if (name) return name;
@@ -436,7 +458,33 @@ async function readGoal(indexPath, threadId) {
 }
 
 function notificationKey({ indexPath, threadId, turnId }) {
-    return turnId ? `${indexPath.toLowerCase()}\0${threadId}\0${turnId}` : null;
+    if (!turnId) return null;
+    const address = `${normalize(indexPath).toLowerCase()}\0${threadId.toLowerCase()}\0${turnId}`;
+    return createHash('sha256').update(address).digest('hex');
+}
+
+async function loadHandledTurns() {
+    const cutoff = Date.now() - handledRetentionMs;
+    try {
+        const entries = JSON.parse(await readFile(handledPath, 'utf8'));
+        return new Map(entries.filter(entry => Array.isArray(entry) && /^[a-f0-9]{64}$/.test(entry[0])
+            && Number.isFinite(entry[1]) && entry[1] >= cutoff));
+    } catch {
+        // Older installations only stored unread titles. Recover their recent notifications once.
+        const handled = new Map();
+        const files = await readdir(unreadDirectory).catch(() => []);
+        for (const filename of files.filter(name => /^\d+-[a-f0-9-]+\.json$/.test(name))) {
+            const time = Number(filename.split('-', 1)[0]);
+            if (time < cutoff) continue;
+            try {
+                const entry = JSON.parse(await readFile(join(unreadDirectory, filename), 'utf8'));
+                if (typeof entry.indexPath === 'string' && threadIdPattern.test(entry.threadId ?? '')
+                    && turnIdPattern.test(entry.turnId ?? '')) handled.set(notificationKey(entry), time);
+            } catch { /* A damaged title cannot prevent the worker from starting. */ }
+        }
+        await writeAtomically(handledPath, JSON.stringify([...handled])).catch(() => {});
+        return handled;
+    }
 }
 
 function hasReplyRequest(message) {
@@ -498,33 +546,43 @@ async function workState(indexPath, threadId, turnId) {
     }
 }
 
-async function shouldSkipAnnouncement(indexPath, threadId, turnId, duringPlayback, blockedGoalId) {
+async function readStopFade() {
+    const setting = (await readFile(join(__dirname, 'read-stop.txt'), 'utf8').catch(() => '')).trim();
+    if (setting === 'continue') return null;
+    if (['0', '500', '1000'].includes(setting)) return Number(setting);
+    const legacy = (await readFile(join(__dirname, 'stop-on-read.txt'), 'utf8').catch(() => '')).trim();
+    return legacy === '0' ? null : 500;
+}
+
+async function announcementStopFade(indexPath, threadId, turnId, duringPlayback, blockedGoalId) {
     const visibility = await notificationVisibility(indexPath, threadId);
-    if (visibility === 'hidden' || (!duringPlayback && visibility === 'unknown')) return true;
+    if (visibility === 'hidden' || (!duringPlayback && visibility === 'unknown')) return 12;
     const work = await workState(indexPath, threadId, turnId);
-    if (work.unfinished && !(duringPlayback && work.unavailable)) return true;
+    if (work.unfinished && !(duringPlayback && work.unavailable)) return 12;
     if (blockedGoalId && blockedGoalId !== '-') {
         try {
             const goal = await readGoal(indexPath, threadId);
-            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return true;
+            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return 12;
         } catch {
-            if (!duringPlayback) return true;
+            if (!duringPlayback) return 12;
         }
     }
-    if (duringPlayback) {
-        const stopOnRead = (await readFile(join(__dirname, 'stop-on-read.txt'), 'utf8').catch(() => '')).trim();
-        if (stopOnRead === '0') return false;
-    }
     const read = await hasReadTurn(indexPath, threadId, turnId);
-    return read === true || (!duringPlayback && read === undefined);
+    if (duringPlayback) return read === true ? readStopFade() : null;
+    return read === true || read === undefined ? 0 : null;
 }
 
 function run(executable, args, options) {
     return new Promise((resolve, reject) => {
         const child = spawn(executable, args, options);
+        let stdout = '';
+        if (child.stdout) {
+            child.stdout.setEncoding('utf8');
+            child.stdout.on('data', chunk => { stdout = (stdout + chunk).slice(-4096); });
+        }
         child.once('error', reject);
-        child.once('exit', (code, signal) => {
-            if (code === 0) resolve();
+        child.once('close', (code, signal) => {
+            if (code === 0) resolve(stdout);
             else reject(new Error(`Child process failed (${code ?? signal})`));
         });
     });
@@ -537,81 +595,100 @@ async function readVolume() {
 
 async function playSpeech(volume, options, test = false) {
     await mkdir(scratchDirectory, { recursive: true });
-    return run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
-        '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(speechCommand, 'utf16le').toString('base64'),
-    ], {
-        stdio: test ? 'inherit' : 'ignore', windowsHide: true,
-        env: {
-            ...process.env,
-            TEMP: scratchDirectory,
-            TMP: scratchDirectory,
-            TMPDIR: scratchDirectory,
-            CODEX_VOICE_DIRECTORY: __dirname,
-            CODEX_VOICE_TEST: test ? '1' : '',
-            CODEX_VOICE_VOLUME: '100',
-            CODEX_VOICE_GAIN: String(volume),
-            CODEX_VOICE_REPLAY: '',
-            CODEX_VOICE_TITLE: '',
-            CODEX_VOICE_TURN: '',
-            CODEX_VOICE_GOAL: '',
-            ...options,
-        },
-    });
+    const scriptPath = join(scratchDirectory, `speech-${randomUUID()}.ps1`);
+    await writeFile(scriptPath, '\uFEFF' + speechCommand, { flag: 'wx' });
+    try {
+        return await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+            '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
+        ], {
+            stdio: test ? 'inherit' : options.CODEX_VOICE_TURN ? ['ignore', 'pipe', 'ignore'] : 'ignore',
+            windowsHide: true,
+            env: {
+                ...process.env,
+                TEMP: scratchDirectory,
+                TMP: scratchDirectory,
+                TMPDIR: scratchDirectory,
+                CODEX_VOICE_DIRECTORY: __dirname,
+                CODEX_VOICE_TEST: test ? '1' : '',
+                CODEX_VOICE_VOLUME: '100',
+                CODEX_VOICE_GAIN: String(volume),
+                CODEX_VOICE_REPLAY: '',
+                CODEX_VOICE_TITLE: '',
+                CODEX_VOICE_TURN: '',
+                CODEX_VOICE_GOAL: '',
+                ...options,
+            },
+        });
+    } finally {
+        await unlink(scriptPath).catch(() => {});
+    }
 }
 
-async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, needsReply }, mode, handled) {
+async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, needsReply }, mode, handled, handoff) {
     const test = mode === '--preview' || mode === '--speak-test';
-    const volume = await readVolume();
-    if (mode === '--speak-test') process.stdout.write(`Volume: ${volume}\n`);
-    if (volume === 0 && mode === '--speak-test') return;
+    let volume;
+    if (mode === '--speak-test') {
+        volume = await readVolume();
+        process.stdout.write(`Volume: ${volume}\n`);
+        if (volume === 0) return;
+    }
 
     const index = indexPath || defaultIndex;
     const key = notificationKey({ indexPath: index, threadId, turnId });
-    if (!test && key && handled?.has(key)) return;
+    if (!test && key && handled?.has(key)) return 'duplicate';
+    let revision;
     if (!test) {
+        if (handoff?.readyAt > performance.now()) return 'waiting';
         const visibility = await notificationVisibility(index, threadId);
         if (visibility === 'unknown') return 'retry';
-        if (visibility === 'hidden') return;
+        if (visibility === 'hidden') return 'hidden-session';
         const initial = await workState(index, threadId, turnId);
         const initiallyRead = await hasReadTurn(index, threadId, turnId);
         if (initial.unavailable || initiallyRead === undefined) return 'retry';
-        if (initial.unfinished || initiallyRead) return;
-        // Queue and history are published separately. Wait through handoff and discard stale completions.
-        await delay(1800);
-        const settled = await workState(index, threadId, turnId);
-        if (settled.unavailable) return 'retry';
-        if (settled.unfinished || settled.revision !== initial.revision) return;
+        if (initiallyRead) return 'already-read';
+        if (initial.unfinished) return 'session-still-working';
+        // Give Codex time to publish queue changes without holding up other sessions.
+        revision = handoff?.revision ?? initial.revision;
+        if (handoff && handoff.readyAt === undefined) {
+            handoff.revision = revision;
+            handoff.readyAt = performance.now() + handoffDelayMs;
+            return 'waiting';
+        }
+        if (!handoff) await delay(handoffDelayMs);
+        if (initial.revision !== revision) return 'queue-changed';
         let goal;
         try { goal = await readGoal(index, threadId); }
         catch { return 'retry'; }
         if (blockedGoalId) {
-            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return;
+            if (goal?.id !== blockedGoalId || goal.status !== 'blocked') return 'goal-no-longer-blocked';
         } else if (goal?.status === 'active' || goal?.status === 'paused' || goal?.status === 'blocked') {
             const summaryAsks = requestsReply(summary);
-            if (!needsReply && !summaryAsks) return;
+            if (!needsReply && !summaryAsks) return 'goal-still-running';
             if (goal.status === 'blocked') blockedGoalId = goal.id;
             if (!summaryAsks) summary = `${summary ? summary + ' ' : ''}需要你回复后才能继续。`;
         }
     }
-    const indexedTitle = await findTitle(index, threadId.toLowerCase());
-    if (!indexedTitle) return;
+    const indexedTitle = await findTitle(index, threadId.toLowerCase(), handoff ? 0 : undefined);
+    if (!indexedTitle) return handoff ? 'retry' : undefined;
     const title = indexedTitle.replace(/^\[[^\[\]]+\]\s*/, '') || indexedTitle;
     if (!test) {
         const visibility = await notificationVisibility(index, threadId);
-        if (visibility === 'hidden') return;
+        if (visibility === 'hidden') return 'hidden-session';
         if (visibility === 'unknown') return 'retry';
         const work = await workState(index, threadId, turnId);
         const read = await hasReadTurn(index, threadId, turnId);
         if (work.unavailable || read === undefined) return 'retry';
-        if (work.unfinished || read) return;
-        if (key) handled?.set(key, Date.now());
+        if (read) return 'already-read';
+        if (work.unfinished) return 'session-still-working';
+        if (work.revision !== revision) return 'queue-changed';
         if (turnIdPattern.test(turnId || '')) {
             await saveUnreadTitle({ indexPath: index, threadId, turnId, title, blockedGoalId }).catch(() => {
                 process.stderr.write('Could not save the unread Codex session title.\n');
             });
         }
-        if (volume === 0) return;
     }
+    volume ??= await readVolume();
+    if (!test && volume === 0) return { outcome: 'muted', handled: true };
     const requestedStyle = (await readFile(join(__dirname, 'style.txt'), 'utf8').catch(() => '')).trim();
     const style = ['温柔', '轻快', '沉稳'].includes(requestedStyle) ? requestedStyle : '温柔';
     const sentence = `${title.replace(/[。！？.!?]+$/u, '')}。${cleanTitle(summary) || '本轮结束。'}`;
@@ -621,7 +698,7 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
     const engineSetting = (await readFile(join(__dirname, 'engine.txt'), 'utf8').catch(() => '')).trim();
     const engine = engineSetting === 'FireRedTTS3' ? 'FireRedTTS3' : 'M5-TTS';
 
-    await playSpeech(volume, {
+    const stdout = await playSpeech(volume, {
         CODEX_VOICE_ENGINE: engine,
         CODEX_VOICE_SENTENCE: sentence,
         CODEX_VOICE_TITLE: title,
@@ -635,6 +712,10 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
             CODEX_VOICE_GOAL: blockedGoalId || '',
         } : {}),
     }, test);
+    if (!test) {
+        const result = /^SessionBellOutcome=(played|skipped-before-play|stopped-during-playback)\s*$/m.exec(stdout);
+        return { outcome: result?.[1] || 'playback-outcome-unavailable', handled: true };
+    }
 }
 
 function workerState() {
@@ -769,8 +850,8 @@ async function findBlockedGoalTurn(indexPath, goal) {
     } finally { history.close(); }
 }
 
-async function watchBlockedGoals(indexPath) {
-    let observed;
+async function watchBlockedGoals(indexPath, handled) {
+    const observed = new Map();
     for (;;) {
         try {
             const goals = await openCodexDatabase(indexPath, 'goals');
@@ -780,22 +861,19 @@ async function watchBlockedGoals(indexPath) {
                     blocked = goals.prepare("SELECT goal_id AS id, thread_id AS threadId, updated_at_ms AS updatedAt FROM thread_goals WHERE status = 'blocked'").all();
                 } finally { goals.close(); }
                 const current = new Set(blocked.map(goal => goal.id));
-                if (observed) {
-                    for (const goal of blocked) {
-                        if (observed.has(goal.id) || !threadIdPattern.test(goal.threadId)) continue;
-                        const turn = await findBlockedGoalTurn(indexPath, goal);
-                        if (!turn) continue;
-                        await enqueue({
-                            indexPath, threadId: goal.threadId, turnId: turn.id, blockedGoalId: goal.id,
-                            summary: '持续任务遇到阻塞，请查看需要处理的事项。',
-                        });
-                        observed.add(goal.id);
-                    }
-                    observed = new Set([...observed].filter(id => current.has(id)));
-                } else {
-                    // Existing blockers at startup were not new events.
-                    observed = current;
+                const cutoff = Date.now() - recentTurnSeconds * 1000;
+                for (const goal of blocked) {
+                    if (observed.get(goal.id) === goal.updatedAt || goal.updatedAt < cutoff || !threadIdPattern.test(goal.threadId)) continue;
+                    const turn = await findBlockedGoalTurn(indexPath, goal);
+                    if (!turn) continue;
+                    const job = {
+                        indexPath, threadId: goal.threadId, turnId: turn.id, blockedGoalId: goal.id,
+                        summary: '持续任务遇到阻塞，请查看需要处理的事项。',
+                    };
+                    if (!handled.has(notificationKey(job))) await enqueue(job);
+                    observed.set(goal.id, goal.updatedAt);
                 }
+                for (const id of observed.keys()) if (!current.has(id)) observed.delete(id);
             }
         } catch {
             // A busy Codex database is retried without treating it as a state transition.
@@ -805,13 +883,12 @@ async function watchBlockedGoals(indexPath) {
 }
 
 async function watchCompletedTurns(indexPath, handled) {
-    const started = Math.floor(Date.now() / 1000) - 10;
     const examined = new Map();
     for (;;) {
         const now = Date.now();
         for (const records of [examined, handled])
             for (const [key, time] of records)
-                if (time < now - 5 * 60_000) records.delete(key);
+                if (time < now - handledRetentionMs) records.delete(key);
         try {
             const state = await openCodexDatabase(indexPath, 'state');
             if (state) {
@@ -836,7 +913,7 @@ async function watchCompletedTurns(indexPath, handled) {
                         const find = history.prepare(`${publishedTurn} WHERE t.thread_id = ? AND t.turn_id = ?`);
                         const findById = history.prepare(`${publishedTurn} WHERE t.turn_id = ? LIMIT 2`);
                         const latest = Math.floor(now / 1000) - 2;
-                        const earliest = Math.max(started, latest - recentTurnSeconds);
+                        const earliest = Math.floor(now / 1000) - recentTurnSeconds;
                         for (const receipt of receipts) {
                             if (!threadIdPattern.test(receipt.threadId) || !turnIdPattern.test(receipt.turnId)) continue;
                             const job = { indexPath, ...receipt };
@@ -891,9 +968,14 @@ async function workQueue() {
         throw error;
     }
 
-    const handled = new Map();
+    const handled = await loadHandledTurns();
+    const diagnostics = await readFile(diagnosticsPath, 'utf8').then(raw => {
+        const entries = JSON.parse(raw);
+        return Array.isArray(entries) ? entries.slice(-diagnosticsLimit) : [];
+    }).catch(() => []);
+    const handoffs = new Map();
     void watchUnreadTitles();
-    void watchBlockedGoals(defaultIndex);
+    void watchBlockedGoals(defaultIndex, handled);
     void watchCompletedTurns(defaultIndex, handled);
     for (;;) {
         let entries;
@@ -910,16 +992,32 @@ async function workQueue() {
             const path = join(queueDirectory, name);
             const raw = await readFile(path, 'utf8').catch(() => null);
             if (raw === null) continue;
+            let key = null;
+            let outcome = 'invalid-event';
             try {
                 const job = JSON.parse(raw);
                 if (typeof job?.indexPath === 'string' && threadIdPattern.test(job?.threadId ?? '')) {
-                    const result = await speak(job, undefined, handled);
+                    key = notificationKey(job);
+                    if (!handoffs.has(name)) handoffs.set(name, {});
+                    const result = await speak(job, undefined, handled, handoffs.get(name));
                     const enqueuedAt = Number(name.split('-', 1)[0]);
-                    if (result === 'retry' && Date.now() - enqueuedAt < recentTurnSeconds * 1000) continue;
+                    if (result === 'waiting' || (result === 'retry' && Date.now() - enqueuedAt < recentTurnSeconds * 1000)) continue;
+                    outcome = result === 'retry' ? 'metadata-timeout' : result?.outcome || result || 'outcome-unavailable';
+                    if (result?.handled && key) {
+                        handled.set(key, Date.now());
+                        await writeAtomically(handledPath, JSON.stringify([...handled])).catch(() => {
+                            process.stderr.write('Could not save handled Codex turns.\n');
+                        });
+                    }
                 }
             } catch {
+                outcome = 'processing-error';
                 process.stderr.write('Codex voice queue item failed.\n');
             }
+            diagnostics.push({ key, at: Date.now(), outcome });
+            if (diagnostics.length > diagnosticsLimit) diagnostics.shift();
+            await writeAtomically(diagnosticsPath, JSON.stringify(diagnostics)).catch(() => {});
+            handoffs.delete(name);
             await unlink(path).catch(() => {});
         }
         await delay(500);
@@ -929,7 +1027,9 @@ async function workQueue() {
 async function main(args) {
     const mode = args[0];
     if (mode === '--should-skip' || mode === '--should-stop') {
-        process.exitCode = await shouldSkipAnnouncement(args[1], args[2], args[3], mode === '--should-stop', args[4]) ? 0 : 1;
+        const fade = await announcementStopFade(args[1], args[2], args[3], mode === '--should-stop', args[4]);
+        if (args[5] === '--fade' && fade !== null) process.stdout.write(String(fade));
+        process.exitCode = fade === null ? 1 : 0;
         return;
     }
     if (mode === '--is-read') {

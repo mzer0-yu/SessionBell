@@ -16,13 +16,13 @@ internal static class VoicePlayer
 
     private static int Main(string[] args)
     {
-        if (args.Length < 2 || args.Length > 4) return 1;
+        if (args.Length < 2 || args.Length > 5) return 1;
         try
         {
             using (var stop = args.Length >= 3 ? EventWaitHandle.OpenExisting(args[2]) : null)
-            using (var pause = args.Length == 4 ? EventWaitHandle.OpenExisting(args[3]) : null)
+            using (var pause = args.Length >= 4 ? EventWaitHandle.OpenExisting(args[3]) : null)
             using (var reader = new BinaryReader(File.OpenRead(args[0])))
-                Play(reader, args[1], stop, pause);
+                Play(reader, args[1], stop, pause, args.Length == 5 ? args[4] : null);
             return 0;
         }
         catch (Exception error)
@@ -32,7 +32,7 @@ internal static class VoicePlayer
         }
     }
 
-    private static void Play(BinaryReader reader, string volumeFile, EventWaitHandle stop, EventWaitHandle pause)
+    private static void Play(BinaryReader reader, string volumeFile, EventWaitHandle stop, EventWaitHandle pause, string fadeFile)
     {
         WaveFormat format;
         long dataLength = ReadWave(reader, out format);
@@ -41,7 +41,7 @@ internal static class VoicePlayer
         short[] audio = ReadPlaybackAudio(reader, (int)(dataLength / sizeof(short)), format.Channels, (int)format.SampleRate);
         float[] ceiling = BuildGainCeiling(audio, format.Channels, (int)format.SampleRate);
         using (var completed = new AutoResetEvent(false))
-            PlayBuffers(audio, format, volumeFile, ceiling, completed, stop, pause);
+            PlayBuffers(audio, format, volumeFile, ceiling, completed, stop, pause, fadeFile);
     }
 
     private static short[] ReadPlaybackAudio(BinaryReader reader, int sampleCount, int channels, int sampleRate)
@@ -63,7 +63,7 @@ internal static class VoicePlayer
     }
 
     private static void PlayBuffers(short[] audio, WaveFormat format, string volumeFile, float[] ceiling,
-        AutoResetEvent completed, EventWaitHandle stop, EventWaitHandle pause)
+        AutoResetEvent completed, EventWaitHandle stop, EventWaitHandle pause, string fadeFile)
     {
         IntPtr device;
         Check(waveOutOpen(out device, uint.MaxValue, ref format, completed.SafeWaitHandle.DangerousGetHandle(),
@@ -74,28 +74,43 @@ internal static class VoicePlayer
         {
             // Prime the queue before starting the device, even for short clips.
             Check(waveOutPause(device));
-            int frames = Math.Max(1, (int)format.SampleRate * 25 / 1000);
+            int sampleRate = (int)format.SampleRate;
+            int frames = Math.Max(1, sampleRate * 25 / 1000);
             var samples = new short[frames * format.Channels];
             for (int i = 0; i < buffers.Length; i++) buffers[i] = new OutputBuffer(device, samples.Length);
             int preferred = ReadVolume(volumeFile, 100);
             double gain = preferred / 100.0;
             int next = 0;
             bool started = false;
-            Func<bool> waitForResume = () => WaitForResume(device, pause, stop, started);
+            int fadeTotal = 0;
+            int fadeRemaining = 0;
+            Func<bool> canContinue = () => {
+                if (fadeTotal == 0 && stop != null && stop.WaitOne(0))
+                {
+                    if (!started || (pause != null && pause.WaitOne(0))) return false;
+                    int duration = ReadStopFade(fadeFile);
+                    if (duration == 0) return false;
+                    int queuedFrames = 0;
+                    if (duration >= 500)
+                        foreach (var pending in buffers)
+                            if (pending.Pending) queuedFrames += frames;
+                    fadeTotal = Math.Max(1, sampleRate * duration / 1000 - queuedFrames);
+                    fadeRemaining = fadeTotal;
+                }
+                return WaitForResume(device, pause, stop, started);
+            };
             for (int offset = 0; offset < audio.Length;)
             {
                 OutputBuffer buffer = buffers[next];
-                if (!buffer.Wait(completed, waitForResume)) return;
-                bool stopping = stop != null && stop.WaitOne(0);
-                if (stopping && !started) return;
+                if (!buffer.Wait(completed, canContinue)) return;
                 int count = Math.Min(samples.Length, audio.Length - offset);
                 Array.Copy(audio, offset, samples, 0, count);
                 Array.Clear(samples, count, samples.Length - count);
                 preferred = ReadVolume(volumeFile, preferred);
                 gain = ApplyGain(samples, count, format.Channels, preferred, gain, ceiling, offset / format.Channels);
-                if (stopping) FadeStop(samples, count, format.Channels, (int)format.SampleRate);
+                if (fadeTotal > 0) fadeRemaining = FadeStop(samples, count, format.Channels, fadeRemaining, fadeTotal);
                 buffer.Queue(samples);
-                if (stopping) break;
+                if (fadeTotal > 0 && fadeRemaining == 0) break;
                 offset += count;
                 next = (next + 1) % buffers.Length;
                 if (!started && (next == 0 || offset == audio.Length))
@@ -105,7 +120,7 @@ internal static class VoicePlayer
                 }
             }
             foreach (var buffer in buffers)
-                if (!buffer.Wait(completed, waitForResume)) return;
+                if (!buffer.Wait(completed, canContinue)) return;
             drained = true;
         }
         finally
@@ -127,17 +142,32 @@ internal static class VoicePlayer
         return true;
     }
 
-    private static void FadeStop(short[] samples, int count, int channels, int sampleRate)
+    private static int ReadStopFade(string file)
     {
-        int fadeFrames = Math.Max(1, Math.Min(count / channels, sampleRate * 12 / 1000));
+        if (file == null) return 12;
+        try
+        {
+            int value;
+            if (int.TryParse(File.ReadAllText(file).Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out value)
+                && value >= 0 && value <= 1000) return value;
+        }
+        catch (IOException) {}
+        catch (UnauthorizedAccessException) {}
+        return 12;
+    }
+
+    private static int FadeStop(short[] samples, int count, int channels, int remaining, int total)
+    {
+        int fadeFrames = Math.Min(count / channels, remaining);
         for (int frame = 0; frame < fadeFrames; frame++)
         {
-            double gain = 1.0 - (frame + 1.0) / fadeFrames;
+            double gain = (remaining - frame - 1.0) / total;
             for (int ch = 0; ch < channels; ch++)
                 samples[frame * channels + ch] = (short)Math.Round(samples[frame * channels + ch] * gain);
         }
         int end = fadeFrames * channels;
         Array.Clear(samples, end, samples.Length - end);
+        return remaining - fadeFrames;
     }
 
     private static int ReadVolume(string file, int previous)
