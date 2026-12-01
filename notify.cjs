@@ -1,9 +1,11 @@
 const { spawn } = require('node:child_process');
 const { createHash, randomUUID } = require('node:crypto');
-const { mkdir, readFile, readdir, rename, unlink, writeFile } = require('node:fs/promises');
+const { watch } = require('node:fs');
+const { access, mkdir, readFile, readdir, rename, rmdir, unlink, writeFile } = require('node:fs/promises');
 const { createConnection, createServer } = require('node:net');
 const { homedir } = require('node:os');
 const { dirname, join, normalize } = require('node:path');
+const { createInterface } = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const queueDirectory = join(__dirname, 'queue');
@@ -11,6 +13,7 @@ const unreadDirectory = join(__dirname, 'unread');
 const unreadTitlePath = join(__dirname, 'unread-title.txt');
 const handledPath = join(__dirname, 'handled-turns.json');
 const diagnosticsPath = join(__dirname, 'announcement-diagnostics.json');
+const draftActivityPath = join(__dirname, 'draft-activity.json');
 const scratchDirectory = join(__dirname, 'scratch');
 const defaultIndex = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'session_index.jsonl');
 const workerId = createHash('sha256').update(__dirname.toLowerCase()).digest('hex').slice(0, 24);
@@ -18,9 +21,11 @@ const workerPipe = `\\\\.\\pipe\\codex-session-voice-${workerId}`;
 const threadIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const turnIdPattern = /^[\w-]{1,160}$/;
 const recentTurnSeconds = 120;
-const handoffDelayMs = 1800;
+const defaultHandoffDelayMs = 1800;
 const handledRetentionMs = 5 * 60_000;
 const diagnosticsLimit = 64;
+const draftActivityMs = 20_000;
+const queueEntryPattern = /^\d+-[a-f0-9-]+\.json$/;
 
 const speechCommand = String.raw`
 $ErrorActionPreference = 'Stop'
@@ -28,6 +33,29 @@ $script:announcementOutcome = 'skipped-before-play'
 
 function Get-VoiceStopFade([switch]$DuringPlayback) {
     if (!$env:CODEX_VOICE_TURN) { return $null }
+    if ($env:CODEX_VOICE_CHECK_PIPE) {
+        $client = $null
+        $reader = $null
+        try {
+            $client = [IO.Pipes.NamedPipeClientStream]::new('.', $env:CODEX_VOICE_CHECK_PIPE, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+            $client.Connect(100)
+            $request = if ($DuringPlayback) { [byte]1 } else { [byte]0 }
+            $client.WriteByte($request)
+            $reader = [IO.StreamReader]::new($client)
+            $response = $reader.ReadLineAsync()
+            if ($response.Wait(125)) {
+                if ($response.Result -ceq 'continue') { return $null }
+                if ($response.Result -match '^\d{1,4}$') {
+                    $duration = [int]$response.Result
+                    if ($duration -le 1000) { return $duration }
+                }
+            }
+        } catch { }
+        finally {
+            if ($reader) { $reader.Dispose() }
+            if ($client) { $client.Dispose() }
+        }
+    }
     $mode = if ($DuringPlayback) { '--should-stop' } else { '--should-skip' }
     $goalId = if ($env:CODEX_VOICE_GOAL) { $env:CODEX_VOICE_GOAL } else { '-' }
     $fade = & $env:CODEX_VOICE_NODE --no-warnings $env:CODEX_VOICE_SCRIPT $mode $env:CODEX_VOICE_INDEX $env:CODEX_VOICE_THREAD $env:CODEX_VOICE_TURN $goalId --fade
@@ -37,7 +65,7 @@ function Get-VoiceStopFade([switch]$DuringPlayback) {
 
 function Test-VoiceShouldSkip { return $null -ne (Get-VoiceStopFade) }
 
-function Play-VoiceAudio($audio, $pauseName) {
+function Play-VoiceAudio($audio, $pauseName, [switch]$Stream) {
     $runtime = Join-Path $env:CODEX_VOICE_DIRECTORY 'desktop-pet\VoicePlayer.exe'
     if (Test-Path -LiteralPath $runtime) {
         $volumePath = Join-Path $env:CODEX_VOICE_DIRECTORY 'volume.txt'
@@ -50,6 +78,7 @@ function Play-VoiceAudio($audio, $pauseName) {
             $player = $null
             try {
                 $arguments = @(('"' + $audio + '"'), ('"' + $volumePath + '"'), $stopName, $pauseName, ('"' + $fadePath + '"'))
+                if ($Stream) { $arguments = @('--pcm-stream') + $arguments }
                 $player = Start-Process -FilePath $runtime -ArgumentList $arguments -WindowStyle Hidden -PassThru
                 [void]$player.Handle
                 $skip = $false
@@ -61,8 +90,9 @@ function Play-VoiceAudio($audio, $pauseName) {
                     try { [IO.File]::WriteAllText($fadePath, [string]$fade) } catch {}
                     [void]$stop.Set()
                 }
-                if ($skip) { return $false }
+                if ($skip -or $player.ExitCode -eq 3) { return $false }
                 if ($player.ExitCode -eq 0) { return $true }
+                if ($Stream) { throw 'Streaming playback failed.' }
                 if ($player.ExitCode -eq 2) { throw 'The cached or synthesized recording is invalid.' }
             } finally {
                 $stop.Dispose()
@@ -71,10 +101,12 @@ function Play-VoiceAudio($audio, $pauseName) {
             }
         } else {
             & $runtime $audio $volumePath
+            if ($LASTEXITCODE -eq 3) { return $false }
             if ($LASTEXITCODE -eq 0) { return $true }
             if ($LASTEXITCODE -eq 2) { throw 'The cached or synthesized recording is invalid.' }
         }
     }
+    if ($Stream) { throw 'Streaming player is unavailable.' }
     if (Test-VoiceShouldSkip) { return $false }
     $gain = [int]$env:CODEX_VOICE_GAIN
     $adjusted = $null
@@ -102,7 +134,7 @@ function Play-VoiceAudio($audio, $pauseName) {
     }
 }
 
-function Play-TitledAudio($audio) {
+function Play-TitledAudio($audio, [switch]$Stream) {
     $playing = Join-Path $env:CODEX_VOICE_DIRECTORY 'playing-title.txt'
     $pause = $null
     $pauseName = ''
@@ -119,7 +151,7 @@ function Play-TitledAudio($audio) {
             [IO.File]::WriteAllLines($playing, [string[]]@([string]$PID, $title, $pauseName))
             $published = $true
         } catch {}
-        return (Play-VoiceAudio $audio $pauseName)
+        return (Play-VoiceAudio $audio $pauseName -Stream:$Stream)
     } finally {
         if ($published) { try { [IO.File]::Delete($playing) } catch {} }
         if ($pause) { $pause.Dispose() }
@@ -191,6 +223,54 @@ function Play-Announcement($audio) {
     }
 }
 
+function Try-StreamAnnouncement {
+    $folder = $env:CODEX_VOICE_STREAM
+    if (!$folder) { return $false }
+    $pcm = Join-Path $folder 'speech.pcm'
+    $done = Join-Path $folder 'done'
+    $failed = Join-Path $folder 'failed'
+    $chimeVolume = 50
+    try {
+        $chime = [IO.File]::ReadAllText((Join-Path $env:CODEX_VOICE_DIRECTORY 'chime-volume.txt')).Trim()
+        $parsed = 0
+        if ([int]::TryParse($chime, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -le 200) {
+            $chimeVolume = $parsed
+        }
+    } catch { }
+    # The enabled chime gives the synthesizer another 210 ms before speech starts.
+    $minimumBuffer = if ($chimeVolume -gt 0) { 11520 } else { 19200 }
+    $bufferWait = [Diagnostics.Stopwatch]::StartNew()
+    $waiting = $false
+    while ($bufferWait.ElapsedMilliseconds -lt 2500) {
+        if (Test-Path -LiteralPath $failed) { return $false }
+        $audio = Get-Item -LiteralPath $pcm -ErrorAction SilentlyContinue
+        if ($audio -and ($audio.Length -ge $minimumBuffer -or (Test-Path -LiteralPath $done))) {
+            try {
+                $env:CODEX_VOICE_STREAM_CHIME = $chimeVolume.ToString([Globalization.CultureInfo]::InvariantCulture)
+                if (!(Play-TitledAudio $pcm -Stream)) {
+                    $script:announcementOutcome = 'stopped-during-playback'
+                    return $true
+                }
+                $script:announcementOutcome = 'played-stream'
+                $latest = Join-Path $env:CODEX_VOICE_DIRECTORY 'last-announcement.wav'
+                Save-ReplayAudio (Join-Path $folder 'speech.wav') $latest $env:CODEX_VOICE_TITLE
+            } catch {
+                # Once playback may have started, never play the whole announcement again.
+                if ($script:announcementOutcome -ne 'played-stream') { $script:announcementOutcome = 'stream-interrupted' }
+                else { [Console]::Error.WriteLine('Could not save the last voice announcement.') }
+            }
+            return $true
+        }
+        if (!$waiting) {
+            if (Test-VoiceShouldSkip) { return $true }
+            $waiting = $true
+        }
+        Start-Sleep -Milliseconds 20
+    }
+    [IO.File]::WriteAllText((Join-Path $folder 'cancel'), '')
+    return $false
+}
+
 function Invoke-NeuralSpeech($engineDirectory, $modelRelativePath) {
     $python = Join-Path $engineDirectory 'venv\Scripts\python.exe'
     $script = Join-Path $engineDirectory 'speak.py'
@@ -242,9 +322,10 @@ try {
         if (!$env:CODEX_VOICE_TITLE) {
             try { $env:CODEX_VOICE_TITLE = [IO.File]::ReadAllText($titlePath).Trim() } catch {}
         }
-        if (!(Play-TitledAudio $latest)) { exit 4 }
+        [void](Play-TitledAudio $latest)
         return
     }
+    if (Try-StreamAnnouncement) { return }
     if (Test-VoiceShouldSkip) { return }
     $preferredDirectory = Join-Path $env:CODEX_VOICE_DIRECTORY 'model-auditions'
     if ($env:CODEX_VOICE_ENGINE -eq 'FireRedTTS3') {
@@ -325,8 +406,16 @@ function readSpokenSummary(message) {
     if (!paragraph) return '';
 
     const text = cleanTitle(paragraph.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[`*_]/g, ''));
-    const firstSentence = text.match(/^.*?(?:[。！？]|[.!?](?=\s|$)|$)/u)?.[0];
-    const content = firstSentence?.replace(/[。！？.!?]+$/u, '');
+    const protectedPeriods = new Set(Array.from(
+        text.matchAll(/\b(?:(?:[A-Za-z]\.){2,}|(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs)\.)/gi),
+        match => match.index + match[0].length - 1,
+    ));
+    let content = text;
+    for (const end of text.matchAll(/[。！？]+[”’」』"]*|[.!?]+[”’」』"]*(?=\s|$|\p{Script=Han})/gu)) {
+        if (end[0] === '.' && protectedPeriods.has(end.index)) continue;
+        content = text.slice(0, end.index) + end[0].replace(/^[。！？.!?]+/u, '');
+        break;
+    }
     return content && [...content].length <= 110 ? `${content}。` : '';
 }
 
@@ -554,11 +643,91 @@ async function readStopFade() {
     return legacy === '0' ? null : 500;
 }
 
+function draftText(value) {
+    if (typeof value === 'string') return value;
+    if (!value || typeof value !== 'object') return '';
+    if (typeof value.text === 'string') return value.text;
+    if (Array.isArray(value.content)) return value.content.map(draftText).join('\n');
+    return draftText(value.document);
+}
+
+function codexDraftSignatures(indexPath) {
+    const { DatabaseSync } = require('node:sqlite');
+    const db = new DatabaseSync(join(dirname(indexPath), '.codex-global-state.sqlite'), {
+        readOnly: true, timeout: 80,
+    });
+    try {
+        const signatures = new Map();
+        const rows = db.prepare(
+            "SELECT value FROM settings WHERE scope = 'atom' " +
+            "AND key IN ('composer-prompt-drafts-v2', 'composer-retained-documents-v1') " +
+            "AND length(value) <= 1048576 ORDER BY key DESC"
+        ).all();
+        for (const row of rows) {
+            const drafts = JSON.parse(row.value);
+            if (!drafts || typeof drafts !== 'object' || Array.isArray(drafts)) return null;
+            for (const [key, record] of Object.entries(drafts)) {
+                if (!key.startsWith('local:')) continue;
+                const threadId = key.slice(6).toLowerCase();
+                if (!threadIdPattern.test(threadId)) continue;
+                const draft = record?.draft ?? record;
+                const content = draftText(typeof draft === 'string' ? draft : (draft?.prompt ?? draft?.document));
+                if (!content.trim()) continue;
+                signatures.set(threadId, createHash('sha256').update(content).digest('hex'));
+            }
+        }
+        return signatures;
+    } finally { db.close(); }
+}
+
+async function watchDraftActivity(indexPath) {
+    let previous;
+    const active = new Map();
+    let written = '';
+    for (;;) {
+        const now = Date.now();
+        try {
+            const next = codexDraftSignatures(indexPath);
+            if (next) {
+                if (previous) {
+                    for (const [id, signature] of next)
+                        if (previous.get(id) !== signature) active.set(id, now + draftActivityMs);
+                    for (const id of active.keys())
+                        if (!next.has(id)) active.delete(id);
+                }
+                previous = next;
+            }
+        } catch { /* Unsupported or temporarily unavailable Codex metadata. */ }
+        for (const [id, expiry] of active)
+            if (expiry <= now) active.delete(id);
+        const snapshot = JSON.stringify(Object.fromEntries(active));
+        if (snapshot !== written) {
+            try {
+                await writeAtomically(draftActivityPath, snapshot);
+                written = snapshot;
+            } catch { /* Retry the next observation. */ }
+        }
+        await delay(350);
+    }
+}
+
+async function isComposing(indexPath, threadId) {
+    if (!indexPath || normalize(indexPath).toLowerCase() !== normalize(defaultIndex).toLowerCase() ||
+        !threadIdPattern.test(threadId || '')) return false;
+    try {
+        const active = JSON.parse(await readFile(draftActivityPath, 'utf8'));
+        const expires = active?.[threadId.toLowerCase()];
+        const now = Date.now();
+        return Number.isFinite(expires) && expires > now && expires <= now + draftActivityMs;
+    } catch { return false; }
+}
+
 async function announcementStopFade(indexPath, threadId, turnId, duringPlayback, blockedGoalId) {
     const visibility = await notificationVisibility(indexPath, threadId);
     if (visibility === 'hidden' || (!duringPlayback && visibility === 'unknown')) return 12;
     const work = await workState(indexPath, threadId, turnId);
     if (work.unfinished && !(duringPlayback && work.unavailable)) return 12;
+    if (await isComposing(indexPath, threadId)) return duringPlayback ? 80 : 0;
     if (blockedGoalId && blockedGoalId !== '-') {
         try {
             const goal = await readGoal(indexPath, threadId);
@@ -593,11 +762,155 @@ async function readVolume() {
     return /^\d{1,3}$/.test(volumeText) && Number(volumeText) <= 200 ? Number(volumeText) : 100;
 }
 
+async function readHandoffDelay() {
+    const setting = (await readFile(join(__dirname, 'handoff-delay-ms.txt'), 'utf8').catch(() => '')).trim();
+    const milliseconds = Number(setting);
+    return /^\d+$/.test(setting) && milliseconds <= 2_147_483_647 ? milliseconds : defaultHandoffDelayMs;
+}
+
+function createM5Streamer() {
+    const root = join(__dirname, 'model-auditions');
+    const python = join(root, 'venv', 'Scripts', 'python.exe');
+    const script = join(root, 'm5_stream.py');
+    let child;
+    let ready = false;
+    let starting = false;
+    let retryAt = 0;
+    let checkEngineAt = 0;
+    let suspended;
+    let active;
+
+    async function clean(request) {
+        if (!request?.released || !request.finished) return;
+        for (const name of ['speech.pcm', 'speech.wav', 'done', 'failed', 'cancel'])
+            await unlink(join(request.path, name)).catch(() => {});
+        await rmdir(request.path).catch(() => {});
+    }
+
+    function finish(request) {
+        if (!request || request.finished) return;
+        clearTimeout(request.timeout);
+        request.finished = true;
+        if (active === request) active = undefined;
+        void clean(request);
+    }
+
+    async function warm() {
+        if (starting || Date.now() < checkEngineAt || process.platform !== 'win32') return;
+        checkEngineAt = Date.now() + 2000;
+        starting = true;
+        try {
+            const engine = (await readFile(join(__dirname, 'engine.txt'), 'utf8').catch(() => '')).trim();
+            if (engine === 'FireRedTTS3') {
+                if (child && !active) {
+                    suspended = child;
+                    child.kill();
+                }
+                return;
+            }
+            if (child || Date.now() < retryAt) return;
+            await Promise.all([python, script, join(root, 'models', 'M5-TTS-50M-ONNX', '.ready'),
+                join(__dirname, 'desktop-pet', 'VoicePlayer.exe')].map(path => access(path)));
+            await mkdir(scratchDirectory, { recursive: true });
+            const processRef = spawn(python, ['-u', script, scratchDirectory], {
+                stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, cwd: root,
+                env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
+                    TEMP: scratchDirectory, TMP: scratchDirectory, TMPDIR: scratchDirectory },
+            });
+            child = processRef;
+            const boot = setTimeout(() => processRef.kill(), 30_000);
+            const lines = createInterface({ input: processRef.stdout });
+            lines.on('line', line => {
+                if (child !== processRef) return;
+                if (line === 'ready') {
+                    clearTimeout(boot);
+                    ready = true;
+                } else if (active?.id === line) finish(active);
+            });
+            processRef.stdin.on('error', () => processRef.kill());
+            processRef.once('error', () => processRef.kill());
+            processRef.once('close', async () => {
+                clearTimeout(boot);
+                lines.close();
+                ready = false;
+                const request = active;
+                if (request) {
+                    await writeFile(join(request.path, 'failed'), '').catch(() => {});
+                    finish(request);
+                }
+                child = undefined;
+                retryAt = suspended === processRef ? 0 : Date.now() + 30_000;
+                suspended = undefined;
+            });
+        } catch {
+            retryAt = Date.now() + 30_000;
+        } finally {
+            starting = false;
+        }
+    }
+
+    return {
+        warm,
+        async submit(text) {
+            if (!ready || active || text.length > 500) return;
+            const processRef = child;
+            const id = 'm5-' + randomUUID();
+            const request = { id, path: join(scratchDirectory, id), text };
+            await mkdir(request.path);
+            if (!ready || child !== processRef) {
+                await rmdir(request.path).catch(() => {});
+                return;
+            }
+            active = request;
+            request.timeout = setTimeout(() => processRef.kill(), 25_000);
+            processRef.stdin.write(JSON.stringify({ id, text }) + '\n', 'utf8');
+            return request;
+        },
+        async release(request) {
+            if (!request || request.released) return;
+            if (!request.finished) await writeFile(join(request.path, 'cancel'), '').catch(() => {});
+            request.released = true;
+            await clean(request);
+        },
+    };
+}
+
+async function openPlaybackCheck(options) {
+    if (process.platform !== 'win32' || !options.CODEX_VOICE_TURN) return;
+    const name = 'sessionbell-check-' + randomUUID();
+    const server = createServer(socket => {
+        socket.on('error', () => {});
+        socket.setTimeout(500, () => socket.destroy());
+        socket.once('data', async bytes => {
+            if (bytes.length !== 1 || bytes[0] > 1) {
+                socket.destroy();
+                return;
+            }
+            try {
+                const fade = await announcementStopFade(options.CODEX_VOICE_INDEX, options.CODEX_VOICE_THREAD,
+                    options.CODEX_VOICE_TURN, bytes[0] === 1, options.CODEX_VOICE_GOAL);
+                socket.end((fade === null ? 'continue' : String(fade)) + '\n');
+            } catch {
+                socket.destroy();
+            }
+        });
+    });
+    try {
+        await new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen('\\\\.\\pipe\\' + name, resolve);
+        });
+    } catch { return; }
+    return { name, server };
+}
+
 async function playSpeech(volume, options, test = false) {
     await mkdir(scratchDirectory, { recursive: true });
     const scriptPath = join(scratchDirectory, `speech-${randomUUID()}.ps1`);
     await writeFile(scriptPath, '\uFEFF' + speechCommand, { flag: 'wx' });
+    let check;
     try {
+        check = await openPlaybackCheck(options);
         return await run(join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
             '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath,
         ], {
@@ -616,15 +929,19 @@ async function playSpeech(volume, options, test = false) {
                 CODEX_VOICE_TITLE: '',
                 CODEX_VOICE_TURN: '',
                 CODEX_VOICE_GOAL: '',
+                CODEX_VOICE_STREAM: '',
+                CODEX_VOICE_STREAM_CHIME: '',
                 ...options,
+                CODEX_VOICE_CHECK_PIPE: check?.name ?? '',
             },
         });
     } finally {
+        check?.server.close();
         await unlink(scriptPath).catch(() => {});
     }
 }
 
-async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, needsReply }, mode, handled, handoff) {
+async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, needsReply }, mode, handled, handoff, streamer) {
     const test = mode === '--preview' || mode === '--speak-test';
     let volume;
     if (mode === '--speak-test') {
@@ -636,6 +953,7 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
     const index = indexPath || defaultIndex;
     const key = notificationKey({ indexPath: index, threadId, turnId });
     if (!test && key && handled?.has(key)) return 'duplicate';
+    if (!test && await isComposing(index, threadId)) return { outcome: 'editing-draft', handled: true };
     let revision;
     if (!test) {
         if (handoff?.readyAt > performance.now()) return 'waiting';
@@ -651,10 +969,13 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
         revision = handoff?.revision ?? initial.revision;
         if (handoff && handoff.readyAt === undefined) {
             handoff.revision = revision;
-            handoff.readyAt = performance.now() + handoffDelayMs;
-            return 'waiting';
+            const milliseconds = await readHandoffDelay();
+            handoff.readyAt = performance.now() + milliseconds;
         }
-        if (!handoff) await delay(handoffDelayMs);
+        if (!handoff) {
+            const milliseconds = await readHandoffDelay();
+            if (milliseconds > 0) await delay(milliseconds);
+        }
         if (initial.revision !== revision) return 'queue-changed';
         let goal;
         try { goal = await readGoal(index, threadId); }
@@ -681,28 +1002,36 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
         if (read) return 'already-read';
         if (work.unfinished) return 'session-still-working';
         if (work.revision !== revision) return 'queue-changed';
-        if (turnIdPattern.test(turnId || '')) {
-            await saveUnreadTitle({ indexPath: index, threadId, turnId, title, blockedGoalId }).catch(() => {
-                process.stderr.write('Could not save the unread Codex session title.\n');
-            });
-        }
     }
+    const sentence = `${title.replace(/[。！？.!?]+$/u, '')}。${cleanTitle(summary) || '本轮结束。'}`;
     volume ??= await readVolume();
+    const engineSetting = (await readFile(join(__dirname, 'engine.txt'), 'utf8').catch(() => '')).trim();
+    const engine = engineSetting === 'FireRedTTS3' ? 'FireRedTTS3' : 'M5-TTS';
+    if (!test && volume > 0 && engine === 'M5-TTS' && handoff && streamer) {
+        if (handoff.stream && handoff.stream.text !== sentence) {
+            await streamer.release(handoff.stream);
+            handoff.stream = undefined;
+        }
+        handoff.stream ??= await streamer.submit(sentence).catch(() => undefined);
+    }
+    if (!test && handoff?.readyAt > performance.now()) return 'waiting';
+    if (!test && turnIdPattern.test(turnId || '')) {
+        await saveUnreadTitle({ indexPath: index, threadId, turnId, title, blockedGoalId }).catch(() => {
+            process.stderr.write('Could not save the unread Codex session title.\n');
+        });
+    }
     if (!test && volume === 0) return { outcome: 'muted', handled: true };
     const requestedStyle = (await readFile(join(__dirname, 'style.txt'), 'utf8').catch(() => '')).trim();
     const style = ['温柔', '轻快', '沉稳'].includes(requestedStyle) ? requestedStyle : '温柔';
-    const sentence = `${title.replace(/[。！？.!?]+$/u, '')}。${cleanTitle(summary) || '本轮结束。'}`;
     if (test) process.stdout.write(`${sentence}\n`);
     if (mode === '--preview') return;
-
-    const engineSetting = (await readFile(join(__dirname, 'engine.txt'), 'utf8').catch(() => '')).trim();
-    const engine = engineSetting === 'FireRedTTS3' ? 'FireRedTTS3' : 'M5-TTS';
 
     const stdout = await playSpeech(volume, {
         CODEX_VOICE_ENGINE: engine,
         CODEX_VOICE_SENTENCE: sentence,
         CODEX_VOICE_TITLE: title,
         CODEX_VOICE_STYLE: style,
+        CODEX_VOICE_STREAM: engine === 'M5-TTS' ? (handoff?.stream?.path ?? '') : '',
         ...(!test ? {
             CODEX_VOICE_NODE: process.execPath,
             CODEX_VOICE_SCRIPT: __filename,
@@ -713,7 +1042,7 @@ async function speak({ indexPath, threadId, turnId, summary, blockedGoalId, need
         } : {}),
     }, test);
     if (!test) {
-        const result = /^SessionBellOutcome=(played|skipped-before-play|stopped-during-playback)\s*$/m.exec(stdout);
+        const result = /^SessionBellOutcome=(played|played-stream|skipped-before-play|stopped-during-playback|stream-interrupted)\s*$/m.exec(stdout);
         return { outcome: result?.[1] || 'playback-outcome-unavailable', handled: true };
     }
 }
@@ -974,13 +1303,55 @@ async function workQueue() {
         return Array.isArray(entries) ? entries.slice(-diagnosticsLimit) : [];
     }).catch(() => []);
     const handoffs = new Map();
+    const streamer = createM5Streamer();
+    let watcher;
+    let queueChanged = false;
+    let wakeQueue;
+    function startQueueWatch() {
+        if (watcher) return;
+        try {
+            const current = watch(queueDirectory, (_, name) => {
+                if (name && !queueEntryPattern.test(name)) return;
+                if (wakeQueue) wakeQueue();
+                else queueChanged = true;
+            });
+            watcher = current;
+            current.on('error', () => {
+                current.close();
+                if (watcher === current) watcher = undefined;
+            });
+        } catch { /* The periodic scan also covers unavailable file notifications. */ }
+    }
+    function waitForQueue() {
+        if (queueChanged) {
+            queueChanged = false;
+            return;
+        }
+        const now = performance.now();
+        let wait = handoffs.size ? 125 : 250;
+        for (const handoff of handoffs.values()) {
+            if (handoff.readyAt > now) wait = Math.min(wait, Math.ceil(handoff.readyAt - now));
+        }
+        return new Promise(resolve => {
+            const timer = setTimeout(wake, wait);
+            function wake() {
+                clearTimeout(timer);
+                wakeQueue = undefined;
+                resolve();
+            }
+            wakeQueue = wake;
+        });
+    }
     void watchUnreadTitles();
+    void watchDraftActivity(defaultIndex);
     void watchBlockedGoals(defaultIndex, handled);
     void watchCompletedTurns(defaultIndex, handled);
     for (;;) {
+        void streamer.warm();
         let entries;
         try {
             await mkdir(queueDirectory, { recursive: true });
+            startQueueWatch();
             entries = await readdir(queueDirectory);
             queueReady = true;
         } catch {
@@ -988,7 +1359,7 @@ async function workQueue() {
             await delay(500);
             continue;
         }
-        for (const name of entries.filter(item => /^\d+-[a-f0-9-]+\.json$/.test(item)).sort()) {
+        for (const name of entries.filter(item => queueEntryPattern.test(item)).sort()) {
             const path = join(queueDirectory, name);
             const raw = await readFile(path, 'utf8').catch(() => null);
             if (raw === null) continue;
@@ -999,7 +1370,7 @@ async function workQueue() {
                 if (typeof job?.indexPath === 'string' && threadIdPattern.test(job?.threadId ?? '')) {
                     key = notificationKey(job);
                     if (!handoffs.has(name)) handoffs.set(name, {});
-                    const result = await speak(job, undefined, handled, handoffs.get(name));
+                    const result = await speak(job, undefined, handled, handoffs.get(name), streamer);
                     const enqueuedAt = Number(name.split('-', 1)[0]);
                     if (result === 'waiting' || (result === 'retry' && Date.now() - enqueuedAt < recentTurnSeconds * 1000)) continue;
                     outcome = result === 'retry' ? 'metadata-timeout' : result?.outcome || result || 'outcome-unavailable';
@@ -1017,10 +1388,11 @@ async function workQueue() {
             diagnostics.push({ key, at: Date.now(), outcome });
             if (diagnostics.length > diagnosticsLimit) diagnostics.shift();
             await writeAtomically(diagnosticsPath, JSON.stringify(diagnostics)).catch(() => {});
+            await streamer.release(handoffs.get(name)?.stream);
             handoffs.delete(name);
             await unlink(path).catch(() => {});
         }
-        await delay(500);
+        await waitForQueue();
     }
 }
 

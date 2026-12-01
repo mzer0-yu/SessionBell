@@ -69,6 +69,20 @@ test('only identified standalone Codex threads produce notifications', { skip: p
         })], { env, windowsHide: true, encoding: 'utf8' });
         assert.equal(preview.status, 0);
         assert.equal(preview.stdout.trim(), 'Parent。本轮检查通过。');
+        for (const [reply, expected] of [
+            ['已完成 U.S. 兼容性检查。其余稍后处理。', '已完成 U.S. 兼容性检查。'],
+            ['已完成 ASP.NET 8.0 回归. 其余稍后处理。', '已完成 ASP.NET 8.0 回归。'],
+            ['Checked Dr. Morgan’s result. Try again tomorrow.', 'Checked Dr. Morgan’s result。'],
+            ['已确认「全部通过。」下一轮继续。', '已确认「全部通过」。'],
+        ]) {
+            const spoken = spawnSync(process.execPath, ['--no-warnings', script, '--preview', index, JSON.stringify({
+                type: 'agent-turn-complete',
+                'thread-id': parent,
+                'last-assistant-message': reply,
+            })], { env, windowsHide: true, encoding: 'utf8' });
+            assert.equal(spoken.status, 0);
+            assert.equal(spoken.stdout.trim(), "Parent。" + expected);
+        }
         fs.mkdirSync(unread);
         fs.writeFileSync(cachedChild, JSON.stringify({ indexPath: index, threadId: child, turnId: 'old', title: 'Attached' }));
         worker = spawn(process.execPath, ['--no-warnings', script, '--worker'], { env, windowsHide: true, stdio: 'ignore' });

@@ -11,16 +11,45 @@ from pathlib import Path
 DIGITS = "零一二三四五六七八九"
 UNITS = {
     "mm": "毫米", "cm": "厘米", "m": "米", "km": "千米", "μm": "微米", "um": "微米",
-    "ms": "毫秒", "s": "秒", "h": "小时", "Hz": "赫兹", "kHz": "千赫兹", "MHz": "兆赫兹",
-    "GHz": "吉赫兹", "kg": "千克", "g": "克", "W": "瓦", "kW": "千瓦", "V": "伏",
-    "MPa": "兆帕", "°C": "摄氏度", "KB": "K B", "MB": "M B", "GB": "G B", "TB": "T B",
+    "ns": "纳秒", "μs": "微秒", "us": "微秒", "ms": "毫秒", "s": "秒", "h": "小时",
+    "Hz": "赫兹", "kHz": "千赫兹", "MHz": "兆赫兹",
+    "GHz": "吉赫兹", "kg": "千克", "g": "克", "mg": "毫克",
+    "W": "瓦", "kW": "千瓦", "kWh": "千瓦时", "V": "伏", "mV": "毫伏",
+    "A": "安培", "mA": "毫安", "mAh": "毫安时", "Ω": "欧姆", "kΩ": "千欧姆",
+    "Pa": "帕", "kPa": "千帕", "MPa": "兆帕", "GPa": "吉帕",
+    "N": "牛顿", "kN": "千牛顿", "N·m": "牛顿米",
+    "mm²": "平方毫米", "cm²": "平方厘米", "m²": "平方米",
+    "mm³": "立方毫米", "cm³": "立方厘米", "m³": "立方米",
+    "°C": "摄氏度", "°F": "华氏度", "KB": "K B", "MB": "M B", "GB": "G B", "TB": "T B",
     "mm/s": "毫米每秒", "m/s": "米每秒", "MB/s": "M B 每秒", "GB/s": "G B 每秒",
+    "dB": "分贝", "fps": "帧每秒", "rpm": "转每分钟",
 }
 FULLWIDTH = str.maketrans({**{chr(code + 0xFEE0): chr(code) for code in range(0x21, 0x7F)
-                             if chr(code).isalnum() or chr(code) in ".%+-:"}, "−": "-", "℃": "°C", "µ": "μ"})
-NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+                             if chr(code).isalnum() or chr(code) in ".%+-:#/<=>"},
+                             "−": "-", "℃": "°C", "℉": "°F", "µ": "μ"})
+NUMBER_SIGNS = {"+": "正", "-": "负", "±": "正负"}
+NUMBER = r"[+±-]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)"
+CPU_USAGE_PERCENT = re.compile(
+    rf"(?<![A-Za-z0-9_])((?i:CPU)[ \t]*占用)(?=\s*"
+    rf"(?:(?:下?降|降低|上?升|提高|回落|回升)(?:到|至)|是|为|约为|达到|保持在|低于|高于|超过|从|由)?\s*"
+    rf"(?:{NUMBER}\s*%|百分之[零〇一二两三四五六七八九十百千\d]))"
+)
+GROUPED_NUMBER = re.compile(r"(?<![\d.,，])\d{1,3}(?:[，,]\d{3})+(?!\d|[，,]\d)")
 UNIT_PATTERN = "|".join(map(re.escape, sorted(UNITS, key=len, reverse=True)))
 MEASUREMENT_PATTERN = rf"({NUMBER})\s*({UNIT_PATTERN})"
+SCIENTIFIC_PATTERN = rf"(?<![A-Za-z0-9.])({NUMBER})[eE]([+-]?\d{{1,3}})(?:\s*({UNIT_PATTERN}))?(?![A-Za-z0-9%]|\.\d)"
+PORT_PATTERN = r"(?<![A-Za-z0-9])((?i:port)|端口)\s*[:：]?\s*(\d{1,5})(?![A-Za-z0-9]|\.\d)"
+MONEY_UNITS = {
+    "CNY": ("元", "分"), "RMB": ("元", "分"), "USD": ("美元", "美分"),
+    "EUR": ("欧元", "欧分"), "GBP": ("英镑", "便士"), "JPY": ("日元", ""),
+}
+CURRENCY = r"(?i:" + "|".join(MONEY_UNITS) + r")"
+MONEY_PATTERN = rf"(?<![A-Za-z0-9.]){CURRENCY}\s*{NUMBER}(?![A-Za-z0-9%]|[.,]\d)"
+FRACTION_PATTERN = r"(?<![A-Za-z0-9./\\-])\d{1,4}\s*/\s*\d{1,4}(?![A-Za-z0-9./\\-])"
+FRACTION_CONTEXT = re.compile(r"(?:完成|通过|剩余|占|比例|有|约|达到)\s*$")
+COMPARISONS = {">=": "大于等于", "<=": "小于等于", "≥": "大于等于", "≤": "小于等于",
+               "≈": "约等于", "≠": "不等于", ">": "大于", "<": "小于"}
+COMPARISON_PATTERN = re.compile(r"(?:>=|<=|[≥≤≈≠><])(?=\s*[+±-]?(?:\d|\.\d))")
 RANGE_UNIT = rf"(?:%|{UNIT_PATTERN})"
 RANGE_PATTERN = re.compile(
     rf"(?<![A-Za-z0-9.])({NUMBER})(?:\s*({RANGE_UNIT}))?\s*[-~–—～至到]\s*"
@@ -32,28 +61,57 @@ HAN_BOUNDARY_SPACE = re.compile(
 HAN_WORD_SPACE = re.compile(r"(?<=[\u3400-\u9fff]) +(?=[\u3400-\u9fff])")
 HAN = re.compile(r"[\u3400-\u9fff]")
 LATIN = re.compile(r"[A-Za-z]")
+WORD_ACRONYMS = {"CUDA", "JSON", "NASA", "NATO", "RAM"}
 TECH_TERMS = {
     "c++": "C plus plus",
     "c#": "C sharp",
     ".net": "dot net",
     "node.js": "Node JS",
+    "asp.net": "A S P dot net",
     "ci/cd": "CI CD",
+    "b2b": "B to B",
+    "o2o": "O to O",
+    "p2p": "P to P",
+    "github": "Git Hub",
+    "gitlab": "Git Lab",
+    "openai": "Open AI",
+    "powershell": "Power Shell",
+    "javascript": "Java Script",
+    "typescript": "Type Script",
+    "postgresql": "Postgres SQL",
+    "sqlite": "SQL lite",
+    "vscode": "VS Code",
+    "macos": "Mac OS",
+    "ios": "i O S",
+    "grpc": "G R P C",
+    "oauth": "O auth",
+    "websocket": "Web Socket",
+    "ipv4": "IP 四",
+    "ipv6": "IP 六",
 }
 TECH_TERM_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, TECH_TERMS)) + r")(?![A-Za-z0-9+#])",
+    r"(?<![A-Za-z0-9])(?:" + "|".join(map(re.escape, sorted(TECH_TERMS, key=len, reverse=True)))
+    + r")(?![A-Za-z0-9+#])",
     re.IGNORECASE,
 )
 MIXED_TOKEN = re.compile(
     rf"(?P<date>(?<![A-Za-z0-9])\d{{4}}[-/]\d{{1,2}}[-/]\d{{1,2}}(?![\d/-]))"
+    rf"|(?P<year>(?<![A-Za-z0-9.])(?:19|20)\d{{2}}(?=\s*年))"
     rf"|(?P<time>(?<!\d)(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?(?![\d:]))"
+    rf"|(?P<http_status>(?<![A-Za-z0-9])(?i:HTTP)\s+[1-5]\d{{2}}(?![A-Za-z0-9]|\.\d))"
+    rf"|(?P<port>{PORT_PATTERN})"
+    rf"|(?P<scientific>{SCIENTIFIC_PATTERN})"
+    rf"|(?P<money>{MONEY_PATTERN})"
     rf"|(?P<version>(?<![A-Za-z0-9])[vV]\d+(?:\.\d+)*(?![A-Za-z0-9]|\.\d)|"
     rf"(?<![A-Za-z0-9.])\d+(?:\.\d+){{2,}}(?![A-Za-z0-9]|\.\d))"
     rf"|(?P<range>{RANGE_PATTERN.pattern})"
     rf"|(?P<percent>{NUMBER}\s*%)"
     rf"|(?P<measure>{MEASUREMENT_PATTERN}(?![A-Za-z0-9]))"
     rf"|(?P<dimension>[234][dD](?![A-Za-z0-9]))"
+    rf"|(?P<fraction>{FRACTION_PATTERN})"
     rf"|(?P<code>[A-Za-z]+-?\d+(?:[A-Za-z]+\d*|\d)*(?![A-Za-z0-9.]))"
-    rf"|(?P<number>(?<![A-Za-z0-9]){NUMBER})"
+    rf"|(?P<number>(?<![A-Za-z0-9.]){NUMBER})"
+    rf"|(?P<english>[A-Za-z]+)"
 )
 
 
@@ -73,8 +131,9 @@ def cardinal(value: int, leading: bool = True) -> str:
 
 def spoken_number(text: str) -> str:
     text = text.replace(",", "")
-    sign = {"-": "负", "+": "正"}.get(text[0], "")
-    integer, separator, fraction = text.lstrip("+-").partition(".")
+    sign = NUMBER_SIGNS.get(text[0], "")
+    integer, separator, fraction = text.lstrip("+±-").partition(".")
+    integer = integer or "0"
     if len(integer) >= 8 or (len(integer) > 1 and integer.startswith("0")):
         whole = digits(integer)
     else:
@@ -84,17 +143,37 @@ def spoken_number(text: str) -> str:
 
 def spoken_quantity(quantity: str, unit: str | None) -> str:
     if unit == "%":
-        sign = {"+": "正", "-": "负"}.get(quantity[0], "")
-        return sign + "百分之" + spoken_number(quantity.lstrip("+-"))
+        sign = NUMBER_SIGNS.get(quantity[0], "")
+        return sign + "百分之" + spoken_number(quantity.lstrip("+±-"))
     if unit is None:
         return spoken_number(quantity)
     return attach_unit(spoken_number(quantity), unit)
 
 
+def spoken_money(code: str, amount: str) -> str:
+    major, minor = MONEY_UNITS[code]
+    sign = NUMBER_SIGNS.get(amount[0], "")
+    whole, point, fraction = amount.lstrip("+±-").partition(".")
+    if point and (len(fraction) > 2 or not minor):
+        return spoken_number(amount) + major
+    cents = int(fraction.ljust(2, "0")) if fraction else 0
+    integer = spoken_number(whole or "0")
+    result = sign + (integer + major if integer != "零" or not cents else "")
+    if not cents:
+        return result
+    if code in {"CNY", "RMB"}:
+        jiao, fen = divmod(cents, 10)
+        return result + (DIGITS[jiao] + "角" if jiao else "零" if integer != "零" else "") + (
+            DIGITS[fen] + "分" if fen else ""
+        )
+    return result + cardinal(cents) + minor
+
+
 def attach_unit(spoken: str, unit: str) -> str:
-    unit_name = UNITS[unit].replace(" ", "")
-    prefix = "每秒" if unit_name.endswith("每秒") else ""
-    return prefix + spoken + unit_name.removesuffix("每秒")
+    name, per, denominator = UNITS[unit].partition("每")
+    name = name.rstrip()
+    gap = " " if name[0].isascii() else ""
+    return per + denominator + spoken + gap + name + gap
 
 
 def spoken_range(token: str) -> str:
@@ -107,6 +186,38 @@ def spoken_range(token: str) -> str:
     return spoken_quantity(start, start_unit) + "到" + spoken_quantity(end, end_unit)
 
 
+PUNCTUATION = str.maketrans(",;:!?.", "，；：！？。")
+CLAUSE_PUNCTUATION = re.compile(r"\s*((?:[,;!?，；：！？]|:(?!//))+|\.{2,}|…+|\.(?![A-Za-z0-9.]))\s*")
+DOTTED_ABBREVIATION = re.compile(r"\b(?:[A-Za-z]\.){2,}$")
+OPENING_MARKS = "（([【「『“‘\" "
+CLOSING_MARKS = "）)]】」』”’\" "
+
+
+def spoken_english(text: str) -> str:
+    if len(text) > 1 and text.isupper() and text not in WORD_ACRONYMS:
+        return " ".join(text)
+    return re.sub(r"(?<=[a-z])([A-Z]{2,})$", lambda match: " " + " ".join(match[1]), text)
+
+
+def normalize_mixed_punctuation(text: str) -> str:
+    def replace(mark: re.Match[str]) -> str:
+        before = text[:mark.start()].rstrip(CLOSING_MARKS)
+        after = text[mark.end():].lstrip(OPENING_MARKS)
+        if not (HAN.fullmatch(before[-1:]) or HAN.fullmatch(after[:1])):
+            return mark[0]
+        if mark[1] == "." and DOTTED_ABBREVIATION.search(text[:mark.end(1)]):
+            return mark[0]
+        if mark[1].startswith(("..", "…")):
+            return "，" if after else "。"
+        marks = mark[1].translate(PUNCTUATION)
+        for strong_mark in "？！。":
+            if strong_mark in marks:
+                return strong_mark
+        return marks[0]
+
+    return CLAUSE_PUNCTUATION.sub(replace, text)
+
+
 def normalize_for_speech(text: str, *, separate_languages: bool = False) -> str:
     def replace(match: re.Match[str]) -> str:
         token, kind = match[0], match.lastgroup
@@ -117,11 +228,29 @@ def normalize_for_speech(text: str, *, separate_languages: bool = False) -> str:
             except ValueError:
                 return token
             return digits(year) + "年" + cardinal(int(month)) + "月" + cardinal(int(day)) + "日"
+        if kind == "year":
+            return digits(token)
         if kind == "time":
-            hour, *rest = token.split(":")
-            return cardinal(int(hour)) + "点" + "".join(spoken_number(part) + unit for part, unit in zip(rest, "分秒"))
+            hour, minute, *seconds = token.split(":")
+            start = cardinal(int(hour)) + "点"
+            if minute == "00" and (not seconds or seconds[0] == "00"):
+                return start + "整"
+            finish = spoken_number(seconds[0]) + "秒" if seconds and seconds[0] != "00" else ""
+            return start + ("零" if minute == "00" else spoken_number(minute)) + "分" + finish
+        if kind == "http_status":
+            return " H T T P " + digits(token.split()[-1])
+        if kind == "port":
+            name, number = re.fullmatch(PORT_PATTERN, token).groups()
+            spoken = digits(number) if int(number) <= 65535 else spoken_number(number)
+            return name + (" " if name.isascii() else "") + spoken
+        if kind == "scientific":
+            mantissa, exponent, unit = re.fullmatch(SCIENTIFIC_PATTERN, token).groups()
+            spoken = spoken_number(mantissa) + "乘以十的" + spoken_number(str(int(exponent))) + "次方"
+            return attach_unit(spoken, unit) if unit else spoken
+        if kind == "money":
+            return spoken_money(token[:3].upper(), token[3:].strip())
         if kind == "version":
-            prefix = "V" if token[0] in "vV" else ""
+            prefix = " V " if token[0] in "vV" else ""
             return prefix + "点".join(map(digits, token.lstrip("vV").split(".")))
         if kind == "range":
             return spoken_range(token)
@@ -132,16 +261,35 @@ def normalize_for_speech(text: str, *, separate_languages: bool = False) -> str:
             return spoken_quantity(quantity, unit)
         if kind == "dimension":
             return digits(token[0]) + "D"
+        if kind == "fraction":
+            left, right = map(int, token.split("/"))
+            if right == 0 or not (
+                FRACTION_CONTEXT.search(text[:match.start()]) or text[match.end():].lstrip().startswith("的")
+            ):
+                return token
+            return cardinal(right) + "分之" + cardinal(left)
         if kind == "code":
-            return re.sub(r"-?(\d+)", lambda part: digits(part[1]), token)
+            return " " + " ".join(digits(part) if part.isdecimal() else spoken_english(part)
+                                  for part in re.findall(r"[A-Za-z]+|\d+", token)) + " "
+        if kind == "english":
+            spoken = spoken_english(token)
+            return f" {spoken} " if spoken != token else token
         return spoken_number(token)
 
     text = text.translate(FULLWIDTH)
+    text = GROUPED_NUMBER.sub(lambda match: match[0].replace("，", ","), text)
+    text = CPU_USAGE_PERCENT.sub(r"\1率", text)
+    if HAN.search(text):
+        text = COMPARISON_PATTERN.sub(lambda match: COMPARISONS[match[0]], text)
+        if LATIN.search(text):
+            text = TECH_TERM_PATTERN.sub(lambda match: " " + TECH_TERMS[match[0].lower()] + " ", text)
     spoken = re.sub(r"\s+", " ", MIXED_TOKEN.sub(replace, text)).strip()
     spoken = HAN_WORD_SPACE.sub("", spoken)
-    spoken = HAN_BOUNDARY_SPACE.sub(" " if separate_languages else "", spoken)
-    spoken = re.sub(r" +([。！？、，；,.!?])", r"\1", spoken)
-    return re.sub(r"([。！？、，；]) +", r"\1", spoken)
+    if separate_languages:
+        spoken = HAN_BOUNDARY_SPACE.sub(" ", spoken)
+    spoken = normalize_mixed_punctuation(spoken)
+    spoken = re.sub(r" +([。！？、，；：,.!?])", r"\1", spoken)
+    return re.sub(r"([。！？、，；：]) +", r"\1", spoken)
 
 
 def synthesize_m5(root: Path, text: str, output: Path) -> None:
@@ -164,9 +312,6 @@ def synthesize_m5(root: Path, text: str, output: Path) -> None:
 
 
 def prepare_mixed_speech(text: str) -> str:
-    text = text.translate(FULLWIDTH)
-    if HAN.search(text) and LATIN.search(text):
-        text = TECH_TERM_PATTERN.sub(lambda match: TECH_TERMS[match[0].lower()], text)
     return normalize_for_speech(text, separate_languages=True)
 
 
